@@ -22,6 +22,8 @@ test("a share is as exposed as its most permissive transport; WebRTC adds the ba
   expect(shareExposure({ via: ["lan"] }, config).level).toBe(3);
   expect(shareExposure({ via: ["lan", "proxied"] }, config).level).toBe(4);
   expect(shareExposure({ via: ["gone"] }, null).level).toBe(3);
+  // A share's own eval grant reads page data whatever its transports allow.
+  expect(shareExposure({ via: ["webrtc-default"], eval: true }, config).level).toBe(4);
 });
 
 test("share status reads like the CLI's", () => {

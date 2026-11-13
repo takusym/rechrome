@@ -88,9 +88,9 @@ export function listenerExposure(l: Pick<Listener, "profiles" | "eval" | "readSe
   return EXPOSURE[3]!;
 }
 
-/** A share reaches through every transport it names; WebRTC devices get the base command set. */
-export function shareExposure(share: Pick<Share, "via">, config: ListenerConfig | null): Exposure {
-  let worst = EXPOSURE[3]!;
+/** A share reaches through every transport it names; WebRTC devices get the base command set. Its own eval grant (--allow-eval) holds on all of them. */
+export function shareExposure(share: Pick<Share, "via" | "eval">, config: ListenerConfig | null): Exposure {
+  let worst = share.eval ? EXPOSURE[4]! : EXPOSURE[3]!;
   for (const via of share.via) {
     const l = config?.listeners.find(x => x.name === via);
     if (l) { const e = listenerExposure(l); if (e.level > worst.level) worst = e; }

@@ -127,7 +127,7 @@ test("share new → connect → drive → session ls → reuse refused → appro
   expect(viewed.info.invite).toMatchObject({ state: "open", used: 0, maxDevices: 1 });
   expect(viewed.info.profileInfo).toEqual([{ key: "qa", name: "", registered: true }]);
   expect(viewed.info.sessions).toEqual([]);
-  expect((await rech(["share", "ls"], hostEnv)).stdout).toMatch(/alice\s+qa\s+webrtc-127-0-0-1\s+0\/1/); // not redeemed
+  expect((await rech(["share", "ls"], hostEnv)).stdout).toMatch(/alice\s+qa\s+webrtc-127-0-0-1\s+scoped\s+0\/1/); // not redeemed
   const connected = await rech(["connect", "--project", link], clientEnv(client), client);
   expect(connected.stderr + connected.stdout).toContain('Connected to share "alice"');
   expect(connected.code).toBe(0);
@@ -198,7 +198,7 @@ test("share new → connect → drive → session ls → reuse refused → appro
 
   // Host view.
   const ls = await rech(["share", "ls"], hostEnv);
-  expect(ls.stdout).toMatch(/alice\s+qa\s+webrtc-127-0-0-1\s+1\/1/);
+  expect(ls.stdout).toMatch(/alice\s+qa\s+webrtc-127-0-0-1\s+scoped\s+1\/1/);
   const devices = await rech(["share", "devices", "alice"], hostEnv);
   expect(devices.stdout).toContain("yes");
   // The device's rechrome, as its last command said (the newer rech above).
@@ -213,7 +213,7 @@ test("share new → connect → drive → session ls → reuse refused → appro
   expect((await pageView(inviteToken)).state).toBe("offline");   // the room is gone: the page says so
 
   // --- A reusable invite: two machines redeem the same link, each gets its own credential ----
-  const team = await rech(["share", "new", "qa", "--name", "team", "--signal", signal, "--reusable", "--ttl", "12h"], hostEnv);
+  const team = await rech(["share", "new", "qa", "--name", "team", "--signal", signal, "--reusable", "--ttl", "12h", "--allow-eval"], hostEnv);
   expect(team.code).toBe(0);
   expect(team.stdout).toContain("Reusable invite: up to 100 devices");
   const teamLink = team.stdout.match(/http:\/\/127\.0\.0\.1:\d+\/share\/#rech1_(?:invite|reusable)_[1-9A-HJ-NP-Za-km-z]{28}/)?.[0]!;
@@ -225,12 +225,15 @@ test("share new → connect → drive → session ls → reuse refused → appro
     expect(c.code).toBe(0);
     expect((await rech(["tab-list"], clientEnv(home), home)).stdout).toContain("Profile: QA");
   }
+  // This share was made with --allow-eval, so its devices may (alice's could not, above); code on the host stays refused.
+  expect((await rech(["eval", "() => 1"], clientEnv(client6), client6)).stdout).toContain("Profile: QA");
+  expect((await rech(["run-code", "async page => 1"], clientEnv(client6), client6)).stdout).not.toContain("Profile:");
   const own6 = await readFile(join(client6, ".rechrome", ".env.local"), "utf8");
   const own7 = await readFile(join(client7, ".rechrome", ".env.local"), "utf8");
   expect(own6).not.toBe(own7);
   expect(own6 + own7).not.toContain(teamLink.split("#")[1]);
   const teamLs = await rech(["share", "ls"], hostEnv);
-  expect(teamLs.stdout).toMatch(/team\s+qa\s+webrtc-127-0-0-1\s+2\/100\s+\S+\s+reusable, 2 redeemed, until /);
+  expect(teamLs.stdout).toMatch(/team\s+qa\s+webrtc-127-0-0-1\s+eval\s+2\/100\s+\S+\s+reusable, 2 redeemed, until /);
   // One device dropped alone; the other keeps working.
   const teamDevs = (await readShares(join(root, ".rechrome", "shares.json"))).shares.find(s => s.label === "team")!.devices;
   expect(teamDevs.length).toBe(2);
