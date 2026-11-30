@@ -45,7 +45,7 @@ import { parseRecordArgs, buildCaptureChunkCode, resolveFfmpeg, resolveFormat, r
 import { watch as watchUpdates } from "./updates.mjs";
 import { PROTOCOL, peerVersionOf, versionFields, versionOrder } from "./peer-version.ts";
 import { closeSessionTabs, describeCloseTabs, envDurationMs, idleSessions, isRechSession, keepLastTab, sessionDisplayName, sessionOfSocket, tabPolicy, ISO_SESSION_TTL_DEFAULT_MS, SESSION_TTL_DEFAULT_MS, type CloseTabsReport } from "./session-tabs.ts";
-import { parseFormsWire, formsOnSession, parseTrialWire, applyTrialCommand, trialDecision, probeSubmitControl, installTrialBlocker, uninstallTrialBlocker, TRIAL_ACTION_COMMANDS, NAVIGATION_COMMANDS, enableOffline, disableOffline, type TrialState } from "./forms.ts";
+import { parseFormsWire, formsOnSession, parseTrialWire, applyTrialCommand, trialDecision, probeSubmitControl, installTrialBlocker, uninstallTrialBlocker, TRIAL_ACTION_COMMANDS, NAVIGATION_COMMANDS, enableOffline, disableOffline, offlineContextAllowed, type TrialState } from "./forms.ts";
 
 const TAILSCALE_BIN = process.env.TAILSCALE_BIN || "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 const CERT_RENEW_THRESHOLD_DAYS = 7;
@@ -1358,6 +1358,11 @@ export async function serve() {
         try {
           const sockOpts = { socketRoot: tmpSocketRoot(), session: namespacedSession, cwd: runWorkDir };
           const { action, offline } = parseTrialWire(filteredArgs);
+          if (action === "on" && offline && !offlineContextAllowed({ ...profileEnv, ...clientEnv })) {
+            rec.result = "refused";
+            log(`exit: 1 | trial --offline refused: not a dedicated context (session=${namespacedSession})`);
+            return Response.json({ status: 1, stdout: "", stderr: `[rech] trial --offline needs a dedicated browser context (one with its own profile/user-data-dir). Refused here because this session drives the shared real Chrome — holding it offline would take its other tabs offline too. Use the dedicated crawl session/profile.\n`, files: [] });
+          }
           if (action === "on" && offline) {
             const confirmed = await enableOffline(sockOpts).catch(() => false);
             if (!confirmed) {
