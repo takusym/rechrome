@@ -1747,6 +1747,34 @@
       "handback": "a client path of its own"
     },
     {
+      "name": "args: forms --help",
+      "args": [
+        "forms",
+        "--help"
+      ],
+      "env": {
+        "PARITY_URL": "http://127.0.0.1:{port}/#key=k1234567890abcdef"
+      },
+      "after": [
+        "sort -u <ROOT>/requests.log 2>/dev/null || true"
+      ],
+      "handback": "a client path of its own"
+    },
+    {
+      "name": "args: trial --help",
+      "args": [
+        "trial",
+        "--help"
+      ],
+      "env": {
+        "PARITY_URL": "http://127.0.0.1:{port}/#key=k1234567890abcdef"
+      },
+      "after": [
+        "sort -u <ROOT>/requests.log 2>/dev/null || true"
+      ],
+      "handback": "a client path of its own"
+    },
+    {
       "name": "args: a special word anywhere",
       "args": [
         "click",

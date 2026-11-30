@@ -56,7 +56,7 @@ const scopedOptions: Record<string, {booleans?: string[]; strings?: string[]}> =
   "read-storage":{strings:["allow-domain","goto"]}, "read-headers":{strings:["allow-domain","seconds","goto"]},
   network:{booleans:["json"]}, close:{booleans:["keep-tabs"]}, record:{strings:["seconds","max-seconds","fps","quality","filename","format"]},
 };
-const internal = new Set(["record","upload","fill-secret","read-secret","read-cookie","read-storage","read-headers","network"]);
+const internal = new Set(["record","upload","fill-secret","read-secret","read-cookie","read-storage","read-headers","network","forms","trial"]);
 
 export function scopedWire(args: readonly string[]): string[] {
   const editor = parseEditor(args);

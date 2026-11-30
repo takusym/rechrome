@@ -45,6 +45,7 @@ import { parseRecordArgs, buildCaptureChunkCode, resolveFfmpeg, resolveFormat, r
 import { watch as watchUpdates } from "./updates.mjs";
 import { PROTOCOL, peerVersionOf, versionFields, versionOrder } from "./peer-version.ts";
 import { closeSessionTabs, describeCloseTabs, envDurationMs, idleSessions, isRechSession, keepLastTab, sessionDisplayName, sessionOfSocket, tabPolicy, ISO_SESSION_TTL_DEFAULT_MS, SESSION_TTL_DEFAULT_MS, type CloseTabsReport } from "./session-tabs.ts";
+import { parseFormsWire, formsOnSession, parseTrialWire, applyTrialCommand, trialDecision, probeSubmitControl } from "./forms.ts";
 
 const TAILSCALE_BIN = process.env.TAILSCALE_BIN || "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 const CERT_RENEW_THRESHOLD_DAYS = 7;
@@ -147,6 +148,9 @@ export const RUN_IDLE_SECONDS = 70 + RECORD_MAX_SECONDS + 20;
 type RecordingEntry = { rec: Recording; dir: string; outputPrefix: string; listener: string; keep: boolean; done?: RecordingSummary; expire?: ReturnType<typeof setTimeout> };
 const recordings = new Map<string, RecordingEntry>();
 const audioHandler = createAudioHandler();
+// Namespaced sessions with the per-session "trial" submit guard on (rech trial on). In-memory: an
+// --isolate session dies with the daemon, so the guard that outlives it buys nothing. See forms.ts.
+const trialSessions = new Set<string>();
 
 /** Rename a finished recording to its final name and hand it to the client like a download. */
 function deliverRecording(entry: RecordingEntry, s: RecordingSummary, filename: string | undefined): { stdout: string; files: string[] } {
@@ -1347,6 +1351,57 @@ export async function serve() {
         return Response.json(reply);
       }
       log(`run: rech ${[rec.cmd, ...rec.args ?? []].join(" ")} (session=${namespacedSession})`);
+
+      // trial: toggle the per-session submit guard (in-memory, keyed by the namespaced session).
+      if (filteredArgs[0] === "trial") {
+        try {
+          const { action } = parseTrialWire(filteredArgs);
+          const { message } = applyTrialCommand(trialSessions, namespacedSession, action);
+          log(`exit: 0 | ${message.split("\n")[0]} (session=${namespacedSession})`);
+          return Response.json({ status: 0, stdout: message + "\n", stderr: "", files: [] });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          return Response.json({ status: 1, stdout: "", stderr: `[rech] ${message}\n`, files: [] });
+        }
+      }
+
+      // The trial guard refuses the actions that can submit a form while this session has it on.
+      // Arg-visible refusals are immediate; click/dblclick need the target inspected in the browser.
+      if (trialSessions.has(namespacedSession)) {
+        const decision = trialDecision(true, filteredArgs);
+        if (decision.kind === "refuse") {
+          rec.result = "refused";
+          log(`exit: 1 | trial guard refused ${filteredArgs[0]} (session=${namespacedSession})`);
+          return Response.json({ status: 1, stdout: "", stderr: `[rech] ${decision.reason}\n`, files: [] });
+        }
+        if (decision.kind === "probe") {
+          try {
+            const { submits } = await probeSubmitControl({ socketRoot: tmpSocketRoot(), session: namespacedSession, cwd: runWorkDir }, decision.target);
+            if (submits) {
+              const reason = `trial mode is on: refusing ${filteredArgs[0]} on ${decision.target} — it is a submit control and would submit the form. Turn the guard off to allow it: rech trial off`;
+              rec.result = "refused";
+              log(`exit: 1 | trial guard refused ${filteredArgs[0]} ${decision.target} (submit control, session=${namespacedSession})`);
+              return Response.json({ status: 1, stdout: "", stderr: `[rech] ${reason}\n`, files: [] });
+            }
+          } catch { /* can't resolve the target: let the click itself report the failure */ }
+        }
+      }
+
+      // forms: read-only JSON of the current page's forms, fields and submit controls. Never types,
+      // clicks, navigates or submits, and never returns field values (only their length). See forms.ts.
+      if (filteredArgs[0] === "forms") {
+        try {
+          parseFormsWire(filteredArgs);
+          const report = await formsOnSession({ socketRoot: tmpSocketRoot(), session: namespacedSession, cwd: runWorkDir });
+          const total = report.forms.reduce((n, f) => n + f.fields.length, 0) + report.standalone.length;
+          log(`exit: 0 | forms (${report.forms.length} forms, ${total} fields)`);
+          return Response.json({ status: 0, stdout: JSON.stringify(report, null, 2) + "\n", stderr: "", files: [] });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          log(`exit: 1 | forms: ${message.split("\n")[0]}`);
+          return Response.json({ status: 1, stdout: "", stderr: `[rech] ${message}\n`, files: [] });
+        }
+      }
 
       // fill-secret: the value arrives in body.secret, never in args; it is handed to the live
       // session over its socket (no child argv) and never logged. See fill-secret.ts.
