@@ -2,14 +2,18 @@
 import { prepareUpload, chunkUploadPayloads, UPLOAD_USAGE, resolveUploadTypes, type UploadPayload } from "./scoped-upload.ts";
 import { readListeners, writeListeners as writeListenersFile, listenerAddress, isLoopback, normalizePrefix, serviceUrl, allowProfiles, denyProfiles, rotateListenerKey, setPublicUrl, canonicalProfileKeys, planProfileRemoval, parseIceUrl, iceLabel, rtcListeners, shareRtcListeners, defaultRtcListener, DEFAULT_RTC, DEFAULT_RTC_NOTE, LEGACY_RTC, type IceServer, type Listener, type ListenerConfig, type RtcListener } from "./listeners.ts";
 import { recordHoldMs } from "./record.ts";
+import { AUDIO_USAGE } from "./audio-bridge.ts";
+import { runAudioStreamCommand } from "./audio-stream-client.ts";
+import { runAudioCommand } from "./audio-bridge-client.ts";
 
 import { file } from "bun";
 import yargs from "yargs";
 import { readExtensionTokenFromProfile } from "./extension-token.ts";
 import { redact } from "./redact.ts";
+import { FORMS_USAGE, parseFormsArgs, TRIAL_USAGE, parseTrialArgs, trialWireArgs } from "./forms.ts";
 import { READ_COOKIE_USAGE, parseReadCookieArgs, readCookieWireArgs, READ_STORAGE_USAGE, parseReadStorageArgs, readStorageWireArgs, READ_SECRET_USAGE, parseReadSecretArgs, readSecretWireArgs, READ_HEADERS_USAGE, parseReadHeadersArgs, readHeadersWireArgs, FILL_SECRET_USAGE, SECRET_MASK, parseFillSecretArgs, fillSecretWireArgs, readSecretSource, totpCode, totpWaitMs } from "./fill-secret.ts";
 import { createHash, randomBytes } from "crypto";
-import { mkdirSync, fstatSync, appendFileSync, existsSync, realpathSync, accessSync, cpSync, unlinkSync, readFileSync, readdirSync, renameSync, readlinkSync, rmdirSync, constants as fsConstants } from "fs";
+import { writeFileSync, mkdirSync, fstatSync, appendFileSync, existsSync, realpathSync, accessSync, cpSync, unlinkSync, readFileSync, readdirSync, renameSync, readlinkSync, rmdirSync, constants as fsConstants } from "fs";
 import { hostname, homedir, networkInterfaces } from "os";
 import { isIP, isIPv4 } from "net";
 import { join, basename, dirname, resolve } from "path";
@@ -17,7 +21,7 @@ import { pathToFileURL } from "url";
 import { createRequire } from "node:module";
 import { spawn as cpSpawn } from "child_process";
 import { readFile, writeFile, rename, chmod, mkdir, stat } from "node:fs/promises";
-import { isDeprecatedPm2Fallback, listsProcess, oxmgrInstallCommand, pickDaemonManager, PM2_DEPRECATION, type DaemonManager } from "./daemon-manager.ts";
+import { isDeprecatedPm2Fallback, listsProcess, oxmgrInstallCommand, pickDaemonManager, PM2_DEPRECATION, windowsSessionProbeScript, windowsSessionWarning, windowsInteractiveServeCommand, type WindowsDesktopSession, type DaemonManager } from "./daemon-manager.ts";
 import { DEFAULT_SIGNAL, INVITE_PATH, WEBRTC, createShare, normalizeSignal, findDevice, findShare, inviteLink, inviteProblem, parseDuration, REUSABLE_DEFAULT_TTL, REUSABLE_MAX_DEVICES, readShares, updateShares, type Share } from "./shares.ts";
 import { bearerOf, looksLikeToken, newToken, parseToken, redactSecrets } from "./secret.ts";
 import { WebrtcClient, loadRTC, runBridge, spawnBridge } from "./webrtc.ts";
@@ -27,6 +31,23 @@ export const ENV_KEY = "RECHROME_URL";
 export const DEFAULT_PORT = 13775;
 // Home dir: HOME on POSIX, USERPROFILE on Windows (handled by os.homedir()).
 export const HOME = homedir();
+
+export async function inspectWindowsSession(pid = process.pid): Promise<WindowsDesktopSession | undefined> {
+  if (process.platform !== "win32") return;
+  const result = Bun.spawn([join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", windowsSessionProbeScript(pid)], {
+    stdout: "pipe", stderr: "ignore", windowsHide: true, timeout: 15000,
+  });
+  const output = await new Response(result.stdout).text();
+  if (await result.exited !== 0) throw new Error("Cannot inspect Windows desktop sessions (CIM/WTS access failed)");
+  return JSON.parse(output);
+}
+
+export function interactiveServeHint(info: WindowsDesktopSession): string {
+  return "Stop only the existing rechrome app first (pm2 stop rechrome, or oxmgr stop rechrome, as applicable; leave the manager and Chrome running). Then run in PowerShell as the same Windows user:\n" + windowsInteractiveServeCommand({
+    bun: Bun.which("bun") ?? process.execPath, script: import.meta.filename,
+    nodeDirectory: dirname(Bun.which("node") ?? process.execPath), home: HOME, userSid: info.userSid,
+  });
+}
 
 // All rechrome state (registry, listeners, extension, logs, daemon output) lives in
 // ~/.rechrome, never next to the code: a bunx/npx install dir is a disposable cache.
@@ -1942,7 +1963,7 @@ async function callServe(
   throwOnFailure = false,
   upload?: UploadPayload,
   secret?: string,
-): Promise<{ status: number; stdout: string; stderr: string; files?: string[]; existingSession?: boolean; secretOut?: string }> {
+): Promise<{ status: number; stdout: string; stderr: string; files?: string[]; existingSession?: boolean; secretOut?: string; audioOut?: unknown; audioStream?: unknown }> {
   const { key, host, port, protocol, extensionId, extensionToken, profileDirectory, userDataDir, loadExtension } = parseUrl(url);
   // Reuse the caller's identity when provided — computing it shells out to `git` several times,
   // and run() has already done so for its log line. Recomputing here would double those git
@@ -2009,6 +2030,11 @@ async function callServe(
     console.error(`[rech] rech-client -> ${serviceUrl(url, "run")}\n  -x: ${detail}`);
     process.exit(1);
   }
+}
+
+/** Only an attended guide can request another bridge probe. */
+export function setupBridgeCanRetry(interactive: boolean, hasGuide: boolean, yes: boolean): boolean {
+  return interactive && hasGuide && !yes;
 }
 
 /** Probe only the temporary setup session; always release it, including on transport errors. */
@@ -2163,7 +2189,7 @@ export function unknownCommandHint(output: string, rechCommands: Iterable<string
   const unknown = output.match(/^Unknown command: (\S+)/m)?.[1];
   if (!unknown) return null;
   const browser = [...output.matchAll(/^ {2}([a-z][a-z0-9-]+) /gm)].map(m => m[1]);
-  const candidates = [...new Set([...rechCommands, ...browser])];
+  const candidates = [...new Set([...rechCommands, "audio", ...browser])];
   const scored = candidates.map(c => ({ c, d: editDistance(unknown.toLowerCase(), c) })).sort((x, y) => x.d - y.d);
   const best = scored[0] && scored[0].d <= Math.max(1, Math.floor(unknown.length / 3)) ? scored[0].c : null;
   return [
@@ -2200,6 +2226,24 @@ async function run(url: string, args: string[], overrideEnv?: Record<string, str
   let secret: string | undefined;
   let upload: UploadPayload | undefined;
   const cmdIdx = args.findIndex(a => !a.startsWith("-s="));
+  if (args[cmdIdx] === "audio") {
+    if (args.some(a => a === "--help" || a === "-h")) { console.log(AUDIO_USAGE); return; }
+    try {
+      await ensureProjectDir(identity.dataDir);
+      if(args.filter(a=>!a.startsWith('-s='))[1]==='stream') {
+        await runAudioStreamCommand(args,(wire)=>callServe(url,wire,overrideEnv,identity,true));
+        return;
+      }
+      const result = await runAudioCommand(args,
+        (wire, data) => callServe(url, wire, overrideEnv, identity, true, data),
+        join(identity.dataDir, "audio"));
+      console.log(JSON.stringify(result));
+    } catch {
+      console.error("[rech] audio command failed. Check `rech audio --help`, the selected page, output directory and updated management daemon. No page output or audio bytes were printed.");
+      process.exitCode = 1;
+    }
+    return;
+  }
   if (args[cmdIdx] === "read-cookie") {
     if (args.some(a => a === "--help" || a === "-h")) { console.log(READ_COOKIE_USAGE); process.exit(0); }
     let cwire: string[];
@@ -2273,6 +2317,26 @@ async function run(url: string, args: string[], overrideEnv?: Record<string, str
       args = [...args.filter(a => a.startsWith("-s=")), ...hwire];
     } catch (err) {
       console.error(`[rech] ${err instanceof Error ? err.message : String(err)}\n${READ_HEADERS_USAGE}`);
+      process.exit(2);
+    }
+  }
+  if (args[cmdIdx] === "forms") {
+    // Read-only; its JSON goes to stdout through the normal path. Validate here for an early error.
+    if (args.some(a => a === "--help" || a === "-h")) { console.log(FORMS_USAGE); process.exit(0); }
+    try {
+      parseFormsArgs(args.slice(cmdIdx));
+    } catch (err) {
+      console.error(`[rech] ${err instanceof Error ? err.message : String(err)}\n${FORMS_USAGE}`);
+      process.exit(2);
+    }
+  }
+  if (args[cmdIdx] === "trial") {
+    if (args.some(a => a === "--help" || a === "-h")) { console.log(TRIAL_USAGE); process.exit(0); }
+    try {
+      const wire = trialWireArgs(parseTrialArgs(args.slice(cmdIdx)));
+      args = [...args.filter(a => a.startsWith("-s=")), ...wire];
+    } catch (err) {
+      console.error(`[rech] ${err instanceof Error ? err.message : String(err)}\n${TRIAL_USAGE}`);
       process.exit(2);
     }
   }
@@ -2747,6 +2811,64 @@ async function oxmgrEnsureAutostart(mgr: DaemonManager): Promise<void> {
   await runPm(mgr, ["service", "install"]);
 }
 
+const PM2_RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const PM2_RUN_NAME = "RechromePm2";
+
+/** Match a direct resurrect command, not an unrelated command mentioning pm2. */
+export function isPm2Resurrect(command: string, bin: string): boolean {
+  const match = command.trim().match(/^(?:"([^"]+)"|(\S+))\s+resurrect\s*$/i);
+  if (!match) return false;
+  const exe = (match[1] ?? match[2]!).replaceAll("/", "\\").toLowerCase();
+  return exe === bin.replaceAll("/", "\\").toLowerCase() || /^pm2(?:\.exe|\.cmd|\.bat)?$/.test(exe);
+}
+
+export function pm2LogonScript(bin: string, env = process.env): string {
+  // Preserve the pm2 home/PATH used by install, including npm and Bun shims.
+  const quote = (s: string) => `'${s.replaceAll("'", "''")}'`;
+  return `$env:PM2_HOME=${quote(env.PM2_HOME || join(HOME, ".pm2"))}; $env:PATH=${quote(env.PATH || "")}; & ${quote(bin)} resurrect; exit $LASTEXITCODE`;
+}
+
+const PM2_LOGON_SCRIPT = join(RECH_DIR, "pm2-logon.ps1");
+export function pm2LogonCommand(): string {
+  // Run values have a 260-character limit: keep environment data in a script.
+  const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return `"${powershell}" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${PM2_LOGON_SCRIPT}"`;
+}
+const logonScriptIO = {
+  exists: () => existsSync(PM2_LOGON_SCRIPT),
+  write: (script: string) => { mkdirSync(RECH_DIR, { recursive: true }); writeFileSync(PM2_LOGON_SCRIPT, "\ufeff" + script, "utf8"); },
+};
+
+type RegistryRunner = (args: string[]) => { exitCode: number; stdout: string };
+const runRegistry: RegistryRunner = args => {
+  const result = Bun.spawnSync([join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe"), ...args], {
+    stdout: "pipe", stderr: "ignore", windowsHide: true, timeout: 5000,
+  });
+  return { exitCode: result.exitCode, stdout: result.stdout.toString() };
+};
+
+/** Read failures are distinct from missing wiring; never silently claim persistence. */
+export function pm2WindowsAutostart(bin: string, install = false, run: RegistryRunner = runRegistry, scriptIO = logonScriptIO): boolean {
+  const desired = pm2LogonCommand();
+  let query = run(["query", PM2_RUN_KEY]);
+  if (query.exitCode !== 0 && install) {
+    // A fresh Windows account may not have a Run key yet.
+    if (run(["add", PM2_RUN_KEY, "/f"]).exitCode === 0) query = run(["query", PM2_RUN_KEY]);
+  }
+  if (query.exitCode !== 0) throw new Error("Cannot inspect Windows logon autostart (HKCU Run).");
+  const commands = [...query.stdout.matchAll(/REG_(?:EXPAND_)?SZ\s+([^\r\n]+)/g)].map(m => m[1]!.trim());
+  // A direct command inherits the standard pm2 home. Custom homes need our explicit wrapper.
+  if (commands.some(command => !process.env.PM2_HOME && isPm2Resurrect(command, bin))) return true;
+  const registered = commands.includes(desired);
+  if (!install) return registered && scriptIO.exists();
+  if (desired.length > 260) throw new Error("Windows logon command exceeds the Run key's 260-character limit.");
+  scriptIO.write(pm2LogonScript(bin));
+  if (registered) return true;
+  if (run(["add", PM2_RUN_KEY, "/v", PM2_RUN_NAME, "/t", "REG_SZ", "/d", desired, "/f"]).exitCode !== 0)
+    throw new Error("Cannot register pm2 resurrect at Windows logon (HKCU Run).");
+  return pm2WindowsAutostart(bin, false, run, scriptIO);
+}
+
 // Capture the process-manager's process list as text (oxmgr `list` / pm2 `jlist`).
 // Match a name in it with listsProcess, not a substring test.
 async function pmList(mgr: DaemonManager = daemonManager()): Promise<string> {
@@ -2913,7 +3035,10 @@ export async function daemonInstall(serveUrl: string): Promise<void> {
       "--cwd", home,
       "--", rechScript, "serve",
     ], daemonEnv);
-    await runPm(mgr, ["save"]); // persist process list for `pm2 resurrect` on reboot
+    if (startCode === 0) {
+      if (await runPm(mgr, ["save"]) !== 0) throw new Error("pm2 save failed; the daemon cannot be restored at logon.");
+      if (IS_WINDOWS && !pm2WindowsAutostart(mgr.bin, true)) throw new Error("Windows pm2 autostart verification failed.");
+    }
   } else {
     const envArgs = Object.entries(daemonEnv).flatMap(([k, v]) => ["--env", `${k}=${v}`]);
     // oxmgr shell-splits the command string (backslashes are escapes, so `C:\Users\…` became
@@ -3989,6 +4114,11 @@ async function setup(opts: SetupOptions = {}): Promise<void> {
       if (await pingManagement()) { ready = true; break; }
     }
     if (!ready) throw new Error("Local management listener did not start; inspect rech status and daemon logs");
+  } else if (IS_WINDOWS) {
+    // Repair older installs even when setup can reuse the already-running daemon.
+    const mgr = daemonManager();
+    if (mgr.id === "pm2" && !pm2WindowsAutostart(mgr.bin, true))
+      throw new Error("Windows pm2 autostart verification failed.");
   }
   console.log(`✓ [1/5] Local management daemon verified; requested profile access: ${desiredBind}`);
 
@@ -4134,6 +4264,9 @@ async function setup(opts: SetupOptions = {}): Promise<void> {
     }
 
     if (bridgeVerified) break;
+    // Unattended setup cannot click the guide's Retry button. Previously it waited
+    // silently for fifteen minutes after a failed handshake (or even with no guide).
+    if (!setupBridgeCanRetry(isTTY, !!guide, !!opts.yes)) break;
     const safeError = bridgeError.replaceAll(token, "[redacted]").replaceAll(serveKey, "[redacted]").slice(0, 700);
     guide?.update("error", `Connection failed: ${safeError}. Check the daemon and reload the extension if needed, then click Retry connection. A replacement token can also be pasted below.`);
     while (Date.now() < bridgeDeadline && !guide?.takeRetry()) await Bun.sleep(500);
@@ -4692,9 +4825,22 @@ export function preferManagementListener(url: string, config: { listeners: Liste
   return next.toString();
 }
 
-export async function transportUrl(url: string): Promise<string> {
+/** Audio must never turn a restricted link into management access. */
+export function isAudioInvocation(args: string[]): boolean {
+  const separator = rechSeparatorIndex(args);
+  if (separator !== -1) return args[separator + 1] === "audio";
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--profile") { i++; continue; }
+    if (arg.startsWith("--profile=") || /^--isolated?(=|$)/.test(arg) || arg === "--isolate" || arg.startsWith("--isolate=") || arg.startsWith("-s=")) continue;
+    return arg === "audio";
+  }
+  return false;
+}
+
+export async function transportUrl(url: string, options: { preserveListener?: boolean } = {}): Promise<string> {
   const parts = shareLinkParts(url);
-  if (!parts?.webrtc) return preferManagementListener(url, await readListeners().catch(() => null));
+  if (!parts?.webrtc) return options.preserveListener ? url : preferManagementListener(url, await readListeners().catch(() => null));
   const info = await spawnBridge(parts.token, parts.origin, selfCommand());
   const bridged = new URL(`http://127.0.0.1:${info.port}/`);
   new URL(url).searchParams.forEach((v, k) => bridged.searchParams.set(k, v));
@@ -4781,7 +4927,7 @@ async function status(): Promise<void> {
     ? await fetch(serviceUrl(url, "ping"), { headers: { Authorization: `Bearer ${parsed.key}` }, signal: AbortSignal.timeout(2000) }).catch(() => null)
     : null;
   const pingBody = pingResponse?.ok || pingResponse?.status === 403
-    ? await pingResponse.json().catch(() => null) as { bind?: string; listener?: string; profiles?: string[] | "*"; degraded?: boolean; consecutiveTimeouts?: number; chromeAccessProblem?: string; share?: string; kind?: string; device?: { id: string; name: string; approved: boolean }; expiresAt?: number; error?: string } | null
+    ? await pingResponse.json().catch(() => null) as { windowsSession?: WindowsDesktopSession; windowsSessionHint?: string; windowsSessionError?: string; bind?: string; listener?: string; profiles?: string[] | "*"; degraded?: boolean; consecutiveTimeouts?: number; chromeAccessProblem?: string; share?: string; kind?: string; device?: { id: string; name: string; approved: boolean }; expiresAt?: number; error?: string } | null
     : null;
   // Show the URL this client connects to; through a proxy, the daemon's bind is on another port.
   const details = [pingBody?.listener && `listener ${pingBody.listener}`, pingBody?.bind && `bind ${pingBody.bind}`].filter(Boolean).join(", ");
@@ -4810,13 +4956,33 @@ async function status(): Promise<void> {
   // No oxmgr/pm2 on PATH must not take down `rech status`: report it instead of throwing.
   let mgr: DaemonManager | undefined;
   if (isHost) try { mgr = daemonManager(); } catch { /* reported below */ }
+  if (pingBody?.windowsSession) {
+    const info = pingBody.windowsSession;
+    console.log(`session:  serve PID ${info.pid}, Windows session ${info.sessionId}; active desktop: ${info.desktopSessionIds.join(", ") || "none"}`);
+    const warning = windowsSessionWarning(info);
+    if (warning) {
+      console.log(warning);
+      if (pingBody.windowsSessionHint) console.log(pingBody.windowsSessionHint);
+    }
+  }
+  if (pingBody?.windowsSessionError) console.log(`session:  ⚠ ${pingBody.windowsSessionError}`);
   if (pingBody?.chromeAccessProblem)
     console.log(`chrome:   ⚠ daemon ${pingBody.chromeAccessProblem}`);
   if (pingBody?.degraded)
     console.log(`relay:    ⚠ degraded (${pingBody.consecutiveTimeouts} consecutive command timeouts) — if it persists, the daemon self-restarts; ${isHost ? `force it now with \`${mgr?.id ?? "oxmgr"} restart ${PM_PROCESS_NAME}\`` : "the daemon host can restart it"}`);
   if (isHost) {
     const daemonRegistered = mgr ? listsProcess(mgr.id, await pmList(mgr).catch(() => ""), PM_PROCESS_NAME) : false;
-    console.log(`daemon:   ${daemonRegistered ? `${mgr!.id} (${PM_PROCESS_NAME})` : mgr ? "not installed" : "not installed (no oxmgr or pm2 on PATH)"}`);
+    let interactiveTask: string | undefined;
+    if (IS_WINDOWS && pingBody?.windowsSession) {
+      const taskName = `Rechrome Interactive Serve-${pingBody.windowsSession.userSid}`;
+      const task = Bun.spawnSync(["schtasks.exe", "/Query", "/TN", taskName], { stdout: "ignore", stderr: "ignore", windowsHide: true, timeout: 10000 });
+      if (task.exitCode === 0) interactiveTask = taskName;
+    }
+    console.log(`daemon:   ${interactiveTask ? `interactive scheduled task wired (${interactiveTask})` : daemonRegistered ? `${mgr!.id} (${PM_PROCESS_NAME})` : mgr ? "not installed" : "not installed (no oxmgr or pm2 on PATH)"}`);
+    if (IS_WINDOWS && mgr?.id === "pm2" && !interactiveTask) {
+      try { console.log(`autostart: ${pm2WindowsAutostart(mgr.bin) ? "wired (Windows logon)" : "not wired — run rech setup"}`); }
+      catch { console.log("autostart: unknown (cannot inspect HKCU Run)"); }
+    }
   }
   // Same resolution as a command: ?profile= in the URL, else PLAYWRIGHT_MCP_PROFILE_DIRECTORY.
   const effective = resolveEffectiveProfile(parsed.profileDirectory);
@@ -4890,6 +5056,11 @@ const HELP_EPILOGUE = `Browser commands (sent to this project's Chrome session):
                      copy a cookie (incl. HttpOnly) into a pipe, never shown or logged
   rech read-storage <local|session> <key> [json-path] --allow-domain <host> [--goto <url>] | <command>
                      copy a localStorage/sessionStorage value into a pipe, never shown or logged
+  rech forms         read-only JSON of the current page's forms, fields and submit controls
+                     (no field values, only their length), each with a selector to fill/click
+  rech [--isolate=<n>] trial <on|off|status>
+                     guard a session: while on, refuse the actions that submit a form
+                     (click a submit control, press Enter, type/fill-secret --submit)
   rech read-headers --allow-domain <host> [--seconds N] [--goto <url>]
                      capture response status + headers (no bodies) to a JSON evidence file;
                      credential header values and URL query values are redacted
@@ -4900,6 +5071,8 @@ const HELP_EPILOGUE = `Browser commands (sent to this project's Chrome session):
                      permission; mjpeg if the host has no ffmpeg
   rech record [--seconds <n>] [...]
                      the same in one call: record n seconds (max 60) and return the file
+  rech audio install <url>       Install an origin-pinned virtual microphone and silent output bridge
+  rech audio --help              Feed a local PCM WAV, capture output, and save ordered WebM files
   rech pw <args>     forward verbatim to playwright-cli, e.g. \`rech pw --version\`
   rech --version     rechrome's version
 
@@ -5154,7 +5327,7 @@ if (import.meta.main) {
       process.exit(1);
     }
     // A WebRTC share link goes through a local bridge; from here on it is plain HTTP.
-    const url = await transportUrl(rawUrl).catch(error => {
+    const url = await transportUrl(rawUrl, { preserveListener: isAudioInvocation(args) }).catch(error => {
       console.error(`[rech] ${error instanceof Error ? error.message : error}`);
       process.exit(1);
     });
