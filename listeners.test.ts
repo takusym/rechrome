@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { validateListeners, authorizeProfileRequest, canReadProfileFile, profileOutputPrefix, normalizePrefix, serviceUrl, allowProfiles, denyProfiles, rotateListenerKey, setPublicUrl, normalizePublicUrl, canonicalProfileKeys, resolveAllowedProfile, planProfileRemoval, type Listener, type ListenerConfig } from "./listeners.ts";
+import { validateListeners, authorizeProfileCommand, authorizeProfileRequest, canReadProfileFile, profileOutputPrefix, normalizePrefix, serviceUrl, allowProfiles, denyProfiles, rotateListenerKey, setPublicUrl, normalizePublicUrl, canonicalProfileKeys, resolveAllowedProfile, planProfileRemoval, type Listener, type ListenerConfig } from "./listeners.ts";
 
 test("normalizes prefixes and preserves them in credential-free API URLs", () => {
   for (const value of ["rechrome", "/rechrome", "/rechrome/"]) expect(normalizePrefix(value)).toBe("/rechrome/");
@@ -56,6 +56,14 @@ test("mouse input (move, down/up, wheel, drag) is as page-scoped as click/hover"
   ]) expect(authorizeProfileRequest(listener, request(args))).toBe("qa");
   // real option overrides stay refused, even on the number-exempt commands
   for (const args of [["mousewheel", "--dy=-100"], ["mousewheel", "0", "--evil"], ["mousemove", "--x=10"], ["drag", "e1", "--foo"]])
+    expect(() => authorizeProfileRequest(listener, request(args))).toThrow(/option overrides/);
+});
+
+test("forms and trial run on scoped listeners with only their own arguments", () => {
+  expect(authorizeProfileCommand(listener, request(["forms"])).args).toEqual(["forms"]);
+  for (const action of ["on", "off", "status"]) expect(authorizeProfileCommand(listener, request(["trial", action])).args).toEqual(["trial", action]);
+  expect(authorizeProfileCommand(listener, request(["trial", "on", "--offline", "-s=crawl"])).args).toEqual(["-s=crawl", "trial", "on", "--offline"]);
+  for (const args of [["trial", "on", "--config=x"], ["forms", "--filename=x"]])
     expect(() => authorizeProfileRequest(listener, request(args))).toThrow(/option overrides/);
 });
 
