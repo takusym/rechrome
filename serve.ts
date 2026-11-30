@@ -45,7 +45,7 @@ import { parseRecordArgs, buildCaptureChunkCode, resolveFfmpeg, resolveFormat, r
 import { watch as watchUpdates } from "./updates.mjs";
 import { PROTOCOL, peerVersionOf, versionFields, versionOrder } from "./peer-version.ts";
 import { closeSessionTabs, describeCloseTabs, envDurationMs, idleSessions, isRechSession, keepLastTab, sessionDisplayName, sessionOfSocket, tabPolicy, ISO_SESSION_TTL_DEFAULT_MS, SESSION_TTL_DEFAULT_MS, type CloseTabsReport } from "./session-tabs.ts";
-import { parseFormsWire, formsOnSession, parseTrialWire, applyTrialCommand, trialDecision, probeSubmitControl } from "./forms.ts";
+import { parseFormsWire, formsOnSession, parseTrialWire, applyTrialCommand, trialDecision, probeSubmitControl, installTrialBlocker, uninstallTrialBlocker, TRIAL_ACTION_COMMANDS } from "./forms.ts";
 
 const TAILSCALE_BIN = process.env.TAILSCALE_BIN || "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 const CERT_RENEW_THRESHOLD_DAYS = 7;
@@ -1357,6 +1357,8 @@ export async function serve() {
         try {
           const { action } = parseTrialWire(filteredArgs);
           const { message } = applyTrialCommand(trialSessions, namespacedSession, action);
+          // Disarm the in-page submit-blocker so form submission works again without a reload.
+          if (action === "off") await uninstallTrialBlocker({ socketRoot: tmpSocketRoot(), session: namespacedSession, cwd: runWorkDir });
           log(`exit: 0 | ${message.split("\n")[0]} (session=${namespacedSession})`);
           return Response.json({ status: 0, stdout: message + "\n", stderr: "", files: [] });
         } catch (error) {
@@ -1385,6 +1387,9 @@ export async function serve() {
             }
           } catch { /* can't resolve the target: let the click itself report the failure */ }
         }
+        // Arm the in-page submit-blocker before any action that could trigger a submit (directly or
+        // via a page handler), so JS form.submit()/requestSubmit() and native submits are blocked too.
+        if (TRIAL_ACTION_COMMANDS.has(filteredArgs[0])) await installTrialBlocker({ socketRoot: tmpSocketRoot(), session: namespacedSession, cwd: runWorkDir });
       }
 
       // forms: read-only JSON of the current page's forms, fields and submit controls. Never types,
