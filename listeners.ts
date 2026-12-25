@@ -1,3 +1,4 @@
+import { scopedWire, sessionArgs } from "./editor-input.ts";
 import { validateUploadPolicy, type UploadPolicy } from "./scoped-upload.ts";
 import { isIP } from "net";
 import { createHash, randomBytes } from "crypto";
@@ -92,6 +93,12 @@ const MAX_RETIRED_PORTS = 32;
 export const LISTENERS_FILE = join(homedir(), ".rechrome", "listeners.json");
 export const isLoopback = (host: string) => host === "::1" || /^127\./.test(host);
 export const listenerAddress = (l: Listener) => `${l.host.includes(":") ? `[${l.host}]` : l.host}:${l.port}`;
+/** A listener's own plain-HTTP URL with its key: how this machine reaches its daemon there. */
+export function listenerUrl(l: Listener): string {
+  const url = new URL(`http://${listenerAddress(l)}${normalizePrefix(l.prefix)}`);
+  url.hash = new URLSearchParams({ key: l.key }).toString();
+  return url.toString();
+}
 export const profileOutputPrefix = (profile: string) => `profiles/${createHash("sha256").update(profile).digest("hex")}/`;
 
 export function normalizePrefix(value = "/"): string {
@@ -184,16 +191,24 @@ export async function writeListeners(config: ListenerConfig): Promise<void> {
 // attachment/config overrides, and commands that manage all browser sessions.
 // mousemove/mousedown/mouseup/mousewheel/drag are page-level input in the same risk class as
 // click/hover/type: they dispatch synthetic input to the page, with no host access and no raw CDP.
-const SCOPED_COMMANDS = new Set(["open", "goto", "tab-new", "tab-list", "tab-select", "tab-close", "snapshot", "screenshot", "click", "dblclick", "drag", "fill", "type", "press", "hover", "mousemove", "mousedown", "mouseup", "mousewheel", "select", "check", "uncheck", "go-back", "go-forward", "reload", "resize", "close", "fill-secret", "forms", "trial", "console", "dialog-accept", "dialog-dismiss", "record"]);
+const SCOPED_COMMANDS = new Set(["open", "goto", "tab-new", "tab-list", "tab-select", "tab-close", "snapshot", "screenshot", "click", "dblclick", "drag", "fill", "type", "paste", "press", "hover", "mousemove", "mousedown", "mouseup", "mousewheel", "select", "check", "uncheck", "go-back", "go-forward", "reload", "resize", "close", "fill-secret", "forms", "trial", "console", "dialog-accept", "dialog-dismiss", "record"]);
 // The CLI options each scoped command may carry (everything else is refused). record uses a
 // start/stop subcommand (a positional) plus these capture/output knobs (record.ts RECORD_OPTIONS).
-const RECORD_SCOPED_OPTS = ["--seconds", "--max-seconds", "--fps", "--quality", "--filename", "--format"];
-export function authorizeProfileRequest(listener: Listener, body: any, caps: { eval?: boolean } = {}): string {
+/** What a request may do beyond its listener's own flags. eval: whether `eval` is granted here (default: the listener's). */
+export type RequestCaps = { eval?: boolean };
+export function authorizeProfileRequest(listener: Listener, body: any, caps: RequestCaps = {}): string {
+  return authorizeProfileCommand(listener, body, caps).profile;
+}
+export function authorizeProfileCommand(listener: Listener, body: any, caps: RequestCaps = {}): {profile:string; args:string[]} {
   if (!body || Array.isArray(body) || !body.identity || typeof body.identity.key !== "string" || !body.identity.key || !Array.isArray(body.args) || body.args.some((a: unknown) => typeof a !== "string")) throw new Error("Scoped requests require identity.key, identity.profile and string args");
   const profile = body.identity.profile;
   if (typeof profile !== "string" || listener.profiles === "*" || !listener.profiles.includes(profile)) throw new Error("Profile is not allowed on this listener");
   if (body.env?.PLAYWRIGHT_MCP_PROFILE_DIRECTORY && body.env.PLAYWRIGHT_MCP_PROFILE_DIRECTORY !== profile) throw new Error("Profile override does not match request identity");
-  const args = body.args.filter((a: string) => /^-s=[a-zA-Z0-9_-]{1,64}$/.test(a) === false);
+  const split = sessionArgs(body.args);
+  if (split.options.length > 1) throw new Error("CLI option overrides are unavailable on profile-scoped listeners");
+  let args: string[];
+  try { args = scopedWire(split.args); }
+  catch { throw new Error("CLI option overrides are unavailable on profile-scoped listeners. Use -- before literal editor text."); }
   if (args[0] === "upload" && listener.uploads === false)
     throw new Error(`Uploads are off on listener "${listener.name}". The host can turn them on: rech listener set ${listener.name} --uploads`);
   if (args[0] === "read-secret" && listener.readSecrets !== true)
@@ -204,13 +219,15 @@ export function authorizeProfileRequest(listener: Listener, body: any, caps: { e
     throw new Error(`read-cookie is off on listener "${listener.name}". The host can turn it on: rech listener set ${listener.name} --read-cookies`);
   if (args[0] === "read-headers" && listener.readHeaders !== true)
     throw new Error(`read-headers is off on listener "${listener.name}". The host can turn it on: rech listener set ${listener.name} --read-headers`);
-  if (args[0] !== "upload" && args[0] !== "read-secret" && args[0] !== "read-cookie" && args[0] !== "read-storage" && args[0] !== "read-headers" && !(args[0] === "eval" && (caps.eval ?? listener.eval === true)) && !SCOPED_COMMANDS.has(args[0])) throw new Error("Command is unavailable on profile-scoped listeners; use the local management listener for arbitrary code or host access");
-  if (body.args.filter((a: string) => a.startsWith("-s=")).length > 1 || args.slice(1).some((a: string) => a.startsWith("-") && !(args[0] === "screenshot" && a === "--full-page") && !(args[0] === "console" && a === "--clear") && !(args[0] === "fill-secret" && (a === "--submit" || a === "--totp" || a.startsWith("--allow-domain="))) && !(args[0] === "read-secret" && a.startsWith("--allow-domain=")) && !(args[0] === "read-cookie" && a.startsWith("--allow-domain=")) && !(args[0] === "read-storage" && (a.startsWith("--allow-domain=") || a.startsWith("--goto="))) && !(args[0] === "read-headers" && (a.startsWith("--allow-domain=") || a.startsWith("--seconds=") || a.startsWith("--goto="))) && !(args[0] === "record" && RECORD_SCOPED_OPTS.some(o => a === o || a.startsWith(o + "="))) && !((args[0] === "mousewheel" || args[0] === "mousemove") && /^-?\d+(?:\.\d+)?$/.test(a)) && !(args[0] === "trial" && (a === "--offline" || a === "--block-network")))) throw new Error("CLI option overrides are unavailable on profile-scoped listeners");
+  if (args[0] === "network" && listener.readHeaders !== true)
+    throw new Error(`network is off on listener "${listener.name}". The host can turn it on: rech listener set ${listener.name} --read-headers`);
+  if (args[0] !== "upload" && args[0] !== "read-secret" && args[0] !== "read-cookie" && args[0] !== "read-storage" && args[0] !== "read-headers" && args[0] !== "network" && !(args[0] === "eval" && (caps.eval ?? listener.eval === true)) && !SCOPED_COMMANDS.has(args[0])) throw new Error("Command is unavailable on profile-scoped listeners; use the local management listener for arbitrary code or host access");
   if (["open", "goto", "tab-new"].includes(args[0]) && args[1] && !/^https?:\/\//i.test(args[1]) && args[1] !== "about:blank") throw new Error("Scoped navigation accepts only HTTP(S) or about:blank");
   // Upload is handled by the byte-only receiver; the caller cannot supply host paths.
   if (args[0] === "upload" && (args.length !== 1 || !body.upload)) throw new Error("Upload requires stdin bytes; host paths are unavailable");
   if (args[0] !== "upload" && body.upload !== undefined) throw new Error("Unexpected upload payload");
-  return profile;
+  // Execute precisely the argv we authorized, with the session switches before any delimiter.
+  return {profile, args:[...split.options, ...args]};
 }
 
 export function canReadProfileFile(listener: Listener, path: string): boolean {

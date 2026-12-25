@@ -193,6 +193,9 @@ describe("trialDecision", () => {
     expect(trialDecision(true, ["type", "hello", "--submit"]).kind).toBe("refuse");
     expect(trialDecision(true, ["fill-secret", "e5", "--submit"]).kind).toBe("refuse");
     expect(trialDecision(true, ["type", "hello"]).kind).toBe("allow");
+    // The editor wire puts options before "--"; the same word after it is text to type.
+    expect(trialDecision(true, ["type", "--submit", "--", "-hello"]).kind).toBe("refuse");
+    expect(trialDecision(true, ["type", "--", "--submit"]).kind).toBe("allow");
     expect(trialDecision(true, ["fill-secret", "e5"]).kind).toBe("allow");
   });
   test("click/dblclick ask for a probe of the target", () => {
@@ -250,7 +253,7 @@ describe("trial submit-blocker code", () => {
     expect(code).toContain("__rechTrialSubmitGuard = false");
   });
   test("the action commands that arm the blocker include the click/key/fill family", () => {
-    for (const c of ["click", "dblclick", "press", "type", "fill", "fill-secret", "select", "check", "uncheck", "hover"]) expect(TRIAL_ACTION_COMMANDS.has(c)).toBe(true);
+    for (const c of ["click", "dblclick", "press", "type", "fill", "paste", "fill-secret", "select", "check", "uncheck", "hover"]) expect(TRIAL_ACTION_COMMANDS.has(c)).toBe(true);
     for (const c of ["forms", "trial", "open", "screenshot", "snapshot"]) expect(TRIAL_ACTION_COMMANDS.has(c)).toBe(false);
   });
 });

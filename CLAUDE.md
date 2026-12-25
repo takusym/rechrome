@@ -28,6 +28,14 @@ predictability contract: a human can tell which browser they're driving from whe
   key) | `cwd`. Don't hard-flip the default — changing the key orphans live sessions.
 - **`rech --isolate <args>`** is sugar for `-s=<random>` — a throwaway session for fragile single-shot
   flows (OAuth/login) that must not share tabs with the worktree's default session.
+- **Ending a session closes its tabs** (#183, `session-tabs.ts`). When a session's relay connection drops,
+  the extension only *ungroups* its tabs and leaves them open, so every path that ends a session (client
+  `close`, `session close`/`prune`, the idle reaper, a revoked share, the wedge heal) goes through serve's
+  `endSession`/close path, which first closes the tabs of that session's own group over its socket. Never
+  reach for tabs outside the session. Bare `--isolate` sessions are reaped after 15 idle min; every other
+  session only with `RECH_SESSION_TTL` (they are documented as kept until closed). Test with
+  `session-tabs.integration.test.ts`, and for real with `RECH_TEST_TAB_LEAK=1 bun test
+  ./session-tabs.browser.test.ts` (headless, disposable profile and extension copy; never the user's Chrome).
 - **Profile precedence**: an explicit `?profile=` in `RECHROME_URL` wins over the
   `PLAYWRIGHT_MCP_PROFILE_DIRECTORY` env var; a mismatch warns once (`resolveEffectiveProfile`). A silent
   mismatch is how an OAuth flow can target the WRONG account.
@@ -42,9 +50,9 @@ Layers: a **listener** is a transport (an address); a **share** (`~/.rechrome/sh
 `shares.ts`) is a grant: profiles + transports (`via`: listener names and/or `webrtc`) + an
 invite + devices. Sessions stay playwright-cli `-s=` sessions, namespaced per share device.
 
-- **Every secret is a `rech1_` token** (`token.ts`: a label `invite_`/`reusable_`/`device_`, then a
+- **Every secret is a `rech1_` token** (`token.ts`: a label `invite_`/`reusable_`/`device_`/`admin_`, then a
   128-bit base58 secret + CRC32 over label and secret; scanner regex
-  `\brech1_(?:(?:invite|reusable|device)_)?[1-9A-HJ-NP-Za-km-z]{28}\b`, unlabeled = older tokens). The
+  `\brech1_(?:(?:invite|reusable|device|admin)_)?[1-9A-HJ-NP-Za-km-z]{28}\b`, unlabeled = older tokens). The
   label is informational and never in the HKDF input: the host's records decide what a token can do.
   Invite links open the invite page at `<origin>/share/#…` (`INVITE_PATH`); only labeled invites
   get that segment, so `shareLinkParts` strips it without guessing. Everything else is HKDF-derived from it: room id, room
@@ -53,6 +61,19 @@ invite + devices. Sessions stay playwright-cli `-s=` sessions, namespaced per sh
 - **Invites are single-use** (`--devices N`): redeeming mints a per-device `rech1_` token, and
   only devices may `/run`. A used invite's room stays open so a second taker hears "already
   used" (a leak signal), not "host offline". Legacy listener `#key=` links are untouched.
+- **Admin access is a separate permission** (`admin.ts`, `~/.rechrome/admin.json`; the hosted page
+  `https://rechrome.pages.dev/admin/` is `ui/` built into the committed `public/admin/` by
+  `bun run build-admin-page`, kept fresh by `admin-page.test.ts`). Management = whole computer, so:
+  its own `rech1_admin_` tokens (a single-use link invite → a per-browser key), its own transports
+  (an admin HTTP socket that serves only `/api/*`, and admin WebRTC rooms on their own `WebrtcHost`),
+  handled by serve's `adminHandle`, never `handle()`. `handle()` refuses an admin bearer on every
+  route (/run, /ping, …) and share credentials never reach `/api`. An admin caller may mint shares
+  but not drive a browser (`/api/control` is local-only) nor mint admin links. Admin HTTP sockets
+  are loopback or Tailscale only (`adminHttpProblem`; the bearer is replayable in cleartext). CORS
+  allows `https://rechrome.pages.dev`, loopback pages and `admin.json` `origins`. The page redeems
+  a link only after a click, and replaces a stored key only for the same `admin.json` `machine`
+  id. Never route an admin token through a listener or a share room. Build the page with
+  `NODE_ENV=production` (bun test sets `test`, which changes the bundle).
 - **WebRTC = the same HTTP API over an e2e-sealed DataChannel** (`webrtc.ts`, `e2e.ts`, ported
   from agent-yes). serve's `handle()` serves both sockets and WebRTC; never add a route that
   only checks transport, always go through `credentialForBearer` + `authorizeCredential`.

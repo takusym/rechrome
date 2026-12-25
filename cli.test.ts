@@ -1,9 +1,9 @@
 import { describe, test, expect } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { formatToken, newToken } from "./secret.ts";
-import { rechCli, shareLinkParts, listenerNextSteps, unknownCommandHint, notConnectedMessage, chooseShareListener, matchProfileLoosely, preferManagementListener, promptChoice, type RechHandlers } from "./rechrome.ts";
+import { rechCli, localDaemonBase, shareLinkParts, listenerNextSteps, unknownCommandHint, notConnectedMessage, chooseShareListener, matchProfileLoosely, preferManagementListener, promptChoice, type RechHandlers } from "./rechrome.ts";
 import { applyIsolateArg, pickSessionName, rechSeparatorIndex as rechSep, isAudioInvocation, transportUrl } from "./rechrome.ts";
 import { isIsoSession } from "./serve.ts";
 
@@ -25,16 +25,53 @@ async function run(argv: string[]) {
   const handlers = Object.fromEntries(["serve", "status", "listListeners", "addListener", "removeListener", "listProfiles",
     "printProfileUri", "setup", "tray", "provisionProfile", "uninstall",
     "urlList", "shareProfiles", "removeProfile", "connect", "listenerPort", "allowListener", "denyListener", "rotateKey", "setListener",
-    "shareNew", "shareList", "shareDevices", "shareEdit", "session", "signalServe", "bridge"].map(n => [n, record(n)])) as unknown as RechHandlers;
+    "shareNew", "shareList", "shareDevices", "shareEdit", "session", "signalServe", "bridge", "ui"].map(n => [n, record(n)])) as unknown as RechHandlers;
   await rechCli(argv, handlers).exitProcess(false).parseAsync();
   return calls;
 }
+
+test("serve accepts foreground and managed daemon modes, rejecting unknown actions", async () => {
+  expect(await run(["serve"])).toEqual([["serve"]]);
+  expect(await run(["serve", "daemon"])).toEqual([["serve", "daemon"]]);
+  await expect(run(["serve", "unknown"])).rejects.toThrow();
+});
 
 test("setup parses options in both --opt value and --opt=value forms, keeping numeric profiles as strings", async () => {
   expect(await run(["setup", "--profile", "18", "--listen=tailscale", "--prefix", "rechrome", "--port=13776", "--token", "t"]))
     .toEqual([["setup", { profile: "18", token: "t", listen: "tailscale", prefix: "rechrome", port: 13776, yes: false }]]);
   expect((await run(["setup", "--yes"]))[0][1]).toMatchObject({ yes: true });
   expect((await run(["setup", "-y"]))[0][1]).toMatchObject({ yes: true });
+});
+
+test("ui opens the settings window and has no browser-link option", async () => {
+  expect(await run(["ui"])).toEqual([["ui"]]);
+  await expect(run(["ui", "--print"])).rejects.toThrow(/Unknown argument/);
+  await expect(run(["ui", "extra"])).rejects.toThrow(/Unknown argument/);
+});
+
+test("setup takes the profile as a positional too, and rejects two different ones", async () => {
+  expect((await run(["setup", "me@example.com"]))[0][1]).toMatchObject({ profile: "me@example.com" });
+  expect((await run(["setup", "Profile 5", "--yes"]))[0][1]).toMatchObject({ profile: "Profile 5", yes: true });
+  expect((await run(["setup", "18"]))[0][1]).toMatchObject({ profile: "18" });
+  expect((await run(["setup", "me@example.com", "--profile", "me@example.com"]))[0][1]).toMatchObject({ profile: "me@example.com" });
+  await expect(run(["setup", "me@example.com", "--profile", "other@example.com"])).rejects.toThrow(/Two profiles given/);
+  await expect(run(["setup", "a@example.com", "b@example.com"])).rejects.toThrow(/Unknown argument/);
+});
+
+test("setup takes the local daemon's scheme, port and key only from a loopback daemon URL", () => {
+  const device = newToken("device");
+  // A saved WebRTC device link is https, but it names the signal server, not this machine's daemon.
+  expect(localDaemonBase(`https://signal.example.com/?profile=me%40example.com#${device}&via=webrtc`, false))
+    .toEqual({ protocol: "http", port: 13775 });
+  expect(localDaemonBase(`https://signal.example.com/#${device}&via=webrtc`, true)).toEqual({ protocol: "https", port: 13775 });
+  // A share served from a loopback listener is still a share: its bearer is not the management key.
+  expect(localDaemonBase(`http://127.0.0.1:13777/rechrome-all/#${device}`, false)).toEqual({ protocol: "http", port: 13775 });
+  expect(localDaemonBase("https://fixture-key@remote.example.com/", false)).toEqual({ protocol: "http", port: 13775 });
+  expect(localDaemonBase("not a url", false)).toEqual({ protocol: "http", port: 13775 });
+  expect(localDaemonBase("http://fixture-key@127.0.0.1:14000/?profile=me%40example.com", false))
+    .toEqual({ protocol: "http", port: 14000, key: "fixture-key" });
+  expect(localDaemonBase("https://localhost:14001/#key=fixture-key", false)).toEqual({ protocol: "https", port: 14001, key: "fixture-key" });
+  expect(localDaemonBase("http://fixture-key@[::1]:14002/", false)).toEqual({ protocol: "http", port: 14002, key: "fixture-key" });
 });
 
 test("setup falls back to RECH_TOKEN and rejects a flag without a value or an unknown flag", async () => {
@@ -121,6 +158,12 @@ test("listener port, allow, deny, rotate-key and set", async () => {
   await expect(run(["listener", "set", "share"])).rejects.toThrow(/public-url/);
   expect(await run(["listener", "set", "share", "--uploads"])).toEqual([["setListener", "share", { publicUrl: undefined, clearPublicUrl: undefined, uploads: true }]]);
   expect(await run(["listener", "set", "share", "--no-uploads"])).toEqual([["setListener", "share", { publicUrl: undefined, clearPublicUrl: undefined, uploads: false }]]);
+  expect(await run(["listener", "set", "share", "--upload-types", "image/*,application/pdf", "--upload-types", "text/csv", "--upload-max-bytes", "25m"]))
+    .toEqual([["setListener", "share", { publicUrl: undefined, clearPublicUrl: undefined, uploadTypes: ["image/*", "application/pdf", "text/csv"], uploadMaxBytes: 25 * 1024 * 1024 }]]);
+  expect(await run(["listener", "set", "share", "--upload-types", "default", "--upload-max-bytes", "none"]))
+    .toEqual([["setListener", "share", { publicUrl: undefined, clearPublicUrl: undefined, uploadTypes: null, uploadMaxBytes: null }]]);
+  await expect(run(["listener", "set", "share", "--upload-types", "csv"])).rejects.toThrow(/--upload-types/);
+  await expect(run(["listener", "set", "share", "--upload-max-bytes", "lots"])).rejects.toThrow(/--upload-max-bytes/);
 });
 
 test("next steps are plain text with the port filled in, so any shell (cmd too) can paste them", () => {
@@ -206,6 +249,28 @@ test("a reader that stops early (| head) is not an error", async () => {
   } finally { server.stop(true); }
 });
 
+test("a reader gone before a download says nothing; a download this machine cannot save is named", async () => {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+    if (new URL(req.url).pathname === "/run") return Response.json({ status: 0, stdout: "saved\n", stderr: "", files: ["a.png"] });
+    return new Response("PNG");
+  } });
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "rech-download-")));
+  try {
+    const env = { ...process.env, RECH_NO_CLIENT_DAEMON: "1", RECH_IDENTITY: "cwd", RECHROME_URL: `http://127.0.0.1:${server.port}/#key=stub-key-0123456789` };
+    // bun emits the failed write as an 'error' event too; nothing reports it while the download runs.
+    const gone = Bun.spawn(["sh", "-c", `"$0" "$1" screenshot | true`, process.execPath, `${import.meta.dir}/rechrome.ts`], { cwd: dir, env, stdout: "pipe", stderr: "pipe" });
+    const [, goneErr] = await Promise.all([gone.exited, new Response(gone.stderr).text()]);
+    expect(goneErr).not.toContain("EPIPE");
+    expect(goneErr).toContain(`[rech] downloaded: ${join(dir, ".rechrome", "output", "a.png")}`);
+    rmSync(join(dir, ".rechrome", "output", "a.png"));
+    mkdirSync(join(dir, ".rechrome", "output", "a.png"));
+    const proc = Bun.spawn([process.execPath, `${import.meta.dir}/rechrome.ts`, "screenshot"], { cwd: dir, env, stdout: "pipe", stderr: "pipe" });
+    const [code, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+    expect(code).toBe(1);
+    expect(stderr).toContain(`[rech] cannot save ${join(dir, ".rechrome", "output", "a.png")}: EISDIR`);
+  } finally { server.stop(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
 // playwright-cli's reply to an unknown command: the error on stderr, its usage listing on stdout.
 const playwrightUsage = `Unknown command: listner
 
@@ -236,18 +301,122 @@ test("an unconfigured client is told both ways to connect, without a help dump",
   expect(message.split("\n")).toHaveLength(3);
 });
 
-async function runRech(args: string[], env: Record<string, string | undefined>) {
+async function runRech(args: string[], env: Record<string, string | undefined>, stdin?: string) {
   const proc = Bun.spawn([process.execPath, `${import.meta.dir}/rechrome.ts`, ...args], {
-    cwd: "/", env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe",
+    cwd: "/", env: { ...process.env, ...env }, stdin: stdin === undefined ? "ignore" : new Blob([stdin]), stdout: "pipe", stderr: "pipe",
   });
   const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
   return { code, stdout, stderr };
 }
 
+test("connect routes stdin, file and environment through the CLI", async () => {
+  const requests: string[] = [];
+  const host = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    requests.push(new URL(request.url).pathname);
+    return new Response("fixture", { status: 409 }); // finish at ping, before saving anything
+  } });
+  const home = mkdtempSync(join(tmpdir(), "rech-connect-cli-"));
+  const url = (source: string) => `http://127.0.0.1:${host.port}/${source}/#key=fixture-connect-key`;
+  const env = { HOME: home, RECHROME_URL: "", RECH_CONNECT_URL: url("env") };
+  try {
+    const file = join(home, "link.txt");
+    writeFileSync(file, `# fixture comment\n${url("file")}\n`, { mode: 0o600 });
+    for (const [args, source] of [
+      [["-"], "stdin"], [["--global", "-"], "stdin"], [["-", "--project"], "stdin"],
+      [["--file", file, "--project"], "file"],
+      [["--from-env"], "env"], [[], "env"],
+    ] as [string[], string][]) {
+      const result = await runRech(["connect", ...args], env, url("stdin"));
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("409");
+      expect(requests.splice(0)).toEqual([`/${source}/ping`]);
+    }
+    const empty = await runRech(["connect", "-"], env, "");
+    expect(empty.code).toBe(1);
+    expect(empty.stderr).toContain("No link on stdin");
+    const conflict = await runRech(["connect", "-", "--file", file], env, url("stdin"));
+    expect(conflict.code).toBe(1);
+    expect(requests).toEqual([]);
+  } finally {
+    host.stop(true);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("remote commands do not depend on the local profile credential registry", async () => {
+  const home = mkdtempSync(join(tmpdir(), "rech-remote-registry-"));
+  mkdirSync(join(home, ".rechrome"));
+  writeFileSync(join(home, ".rechrome", "profiles.yaml"), "invalid registry");
+  writeFileSync(join(home, ".rechrome", "listeners.json"), JSON.stringify({ version: 1, listeners: [] }));
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    const body = await req.json() as { env: Record<string, string> };
+    expect(body.env.PLAYWRIGHT_MCP_PROFILE_DIRECTORY).toBe("remote-profile");
+    expect(body.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN).toBeUndefined();
+    return Response.json({ status: 0, stdout: "remote browser reached\n", stderr: "" });
+  } });
+  try {
+    const result = await runRech(["open", "https://example.com"], {
+      HOME: home, USERPROFILE: home,
+      RECHROME_URL: `http://127.0.0.1:${server.port}/?profile=remote-profile#key=test-remote-key`,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("remote browser reached");
+  } finally { server.stop(true); rmSync(home, { recursive: true, force: true }); }
+});
+
+test("serve exits cleanly when another live server holds its port", async () => {
+  const home = mkdtempSync(join(tmpdir(), "rech-port-conflict-"));
+  mkdirSync(join(home, ".rechrome"));
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("alive") });
+  const listener = { name: "local", host: "127.0.0.1", port: server.port, key: "test-port-conflict-key", profiles: "*" };
+  writeFileSync(join(home, ".rechrome", "listeners.json"), JSON.stringify({ version: 1, listeners: [listener] }));
+  const savedConnection = 'RECHROME_URL="https://remote.invalid/#saved-device-link"\n';
+  const connectionFile = join(home, ".rechrome", ".env.local");
+  writeFileSync(connectionFile, savedConnection);
+  try {
+    const result = await runRech(["serve"], {
+      HOME: home, USERPROFILE: home, RECH_TRAY: "0",
+      RECHROME_URL: "",
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain(`Port ${server.port} already has a live server`);
+    expect(result.stderr).toContain("oxmgr stop rechrome");
+    expect(result.stderr).not.toContain("syscall:");
+    expect(result.stderr).not.toContain("webrtc: listening");
+    expect(readFileSync(connectionFile, "utf8")).toBe(savedConnection);
+    expect(await (await fetch(`http://127.0.0.1:${server.port}`)).text()).toBe("alive");
+  } finally { server.stop(true); rmSync(home, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("serve daemon preserves the selected share while registering the local host", async () => {
+  const home = mkdtempSync(join(tmpdir(), "rech-managed-share-"));
+  const bin = join(home, "bin");
+  mkdirSync(bin); mkdirSync(join(home, ".rechrome"));
+  // Fake managers never start, stop, or inspect real processes.
+  writeFileSync(join(bin, "oxmgr"), '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 0.5.0; fi\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(bin, "pm2"), '#!/bin/sh\necho "[]"\n', { mode: 0o755 });
+  const listener = { name: "local", host: "127.0.0.1", port: 13775, key: "test-local-management-key", profiles: "*" };
+  writeFileSync(join(home, ".rechrome", "listeners.json"), JSON.stringify({ version: 1, listeners: [listener] }));
+  const saved = 'RECHROME_URL="https://remote.invalid/#saved-device-link"\n';
+  // Both places a client link is saved: machine-wide, and ~/.env.local, which wins for every
+  // project under HOME and which installing the daemon used to overwrite with its own URL.
+  const paths = [join(home, ".rechrome", ".env.local"), join(home, ".env.local")];
+  for (const path of paths) writeFileSync(path, saved);
+  try {
+    const result = await runRech(["serve", "daemon"], {
+      HOME: home, USERPROFILE: home, PATH: bin, RECH_TRAY: "0", RECH_DAEMON_MANAGER: "oxmgr",
+      RECHROME_URL: "https://remote.invalid/#saved-device-link",
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Local daemon installed/started");
+    for (const path of paths) expect(readFileSync(path, "utf8")).toBe(saved);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("rech --help is generated from the command tree and needs no daemon", async () => {
   const { code, stdout, stderr } = await runRech(["--help"], { RECHROME_URL: "http://unused-key-0123456789@127.0.0.1:1" });
   expect(code).toBe(0);
-  for (const text of ["rech setup", "rech status", "rech share [profiles..]", "rech connect <url>", "rech listener", "Browser commands", "rech pw <args>", "RECHROME_URL"])
+  for (const text of ["rech setup", "rech status", "rech share [profiles..]", "rech connect [url]", "rech listener", "Browser commands", "rech pw <args>", "RECHROME_URL"])
     expect(stdout).toContain(text);
   expect(stderr).not.toContain("connecting to");
 });
@@ -275,6 +444,28 @@ test("a typo'd command through a daemon shows the rech hint, not playwright's us
   } finally { server.stop(true); }
 });
 
+test.each([
+  { stream: "stdout", args: ["--profile", "Profile 2", "-s=notes", "tab-list"], suggestion: 'rech --profile "Profile 2" -s=notes open <url>' },
+  { stream: "stderr", args: ["tab-list"], suggestion: "rech open <url>" },
+] as const)("a missing session on $stream suggests reopening the same session with rech", async ({ stream, args, suggestion }) => {
+  const home = mkdtempSync(join(tmpdir(), "rech-missing-session-"));
+  const diagnostic = stream === "stdout" ? "The browser" : "Browser";
+  const message = `${diagnostic} 'internal-id' is not open, please run open first\n\n  playwright-cli -s=internal-id open [params]\n`;
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () =>
+    Response.json({ status: 1, [stream]: message }) });
+  try {
+    const env = { HOME: home, USERPROFILE: home, RECHROME_URL: server.url.href };
+    const { code, stdout, stderr } = await runRech([...args], env);
+    expect(code).toBe(1);
+    expect(stderr).toContain(suggestion);
+    expect(stderr).toContain("chrome://extensions");
+    expect(stdout + stderr).not.toContain("playwright-cli");
+    expect(stdout + stderr).not.toContain("rech -s=internal-id");
+    const raw = await runRech(["pw", "tab-list"], env);
+    expect(raw[stream]).toContain(message);
+  } finally { server.stop(true); rmSync(home, { recursive: true, force: true }); }
+});
+
 test("a non-daemon reply (e.g. a proxy 404 under the URL's path prefix) is reported, not JSON-parsed", async () => {
   const seen: string[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
@@ -289,6 +480,31 @@ test("a non-daemon reply (e.g. a proxy 404 under the URL's path prefix) is repor
     expect(stderr).toContain("404 page not found");
     expect(stderr).not.toContain("JSON Parse error");
   } finally { server.stop(true); }
+});
+
+test.each(["headers", "body"] as const)("status reports a reachable link when the auth probe times out waiting for %s", async (delay) => {
+  const home = mkdtempSync(join(tmpdir(), "rech-status-probe-"));
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+    if (new URL(req.url).pathname !== "/ping") return new Response(null, { status: 401 });
+    if (delay === "headers") return new Promise<Response>(() => {});
+    return new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('{"ok":')); },
+    }));
+  } });
+  try {
+    mkdirSync(join(home, ".rechrome"));
+    const local = { name: "local", host: "127.0.0.1", port: 1, key: "local-listener-for-test", profiles: "*" };
+    writeFileSync(join(home, ".rechrome", "listeners.json"), JSON.stringify({ version: 1, listeners: [local] }));
+    const { code, stdout } = await runRech(["status"], {
+      HOME: home, USERPROFILE: home, PATH: home, RECHROME_URL: server.url.href,
+    });
+    expect(code).toBe(0);
+    expect(stdout).toContain(`reachable  ${server.url.href}`);
+    expect(stdout).toContain("HTTP 401");
+    expect(stdout).toContain("auth probe timed out");
+    expect(stdout).toContain("rech status");
+    expect(stdout).not.toMatch(/fresh link|key rejected|stale:/);
+  } finally { server.stop(true); rmSync(home, { recursive: true, force: true }); }
 });
 
 test("status on a daemon host without oxmgr or pm2 reports it instead of throwing", async () => {
@@ -313,16 +529,18 @@ test("-h shows a command's help, and a parse error shows it too, above the error
   const env = { RECHROME_URL: "http://unused-key-0123456789@127.0.0.1:1" };
   const help = await runRech(["connect", "-h"], env);
   expect(help.code).toBe(0);
-  expect(help.stdout).toContain("rech connect <url>");
+  expect(help.stdout).toContain("rech connect [url]");
   expect(help.stdout).toContain("rech share");
   expect(help.stdout).toContain("rech1_");
-  const missing = await runRech(["connect"], env);
+  const missing = await runRech(["connect"], { RECHROME_URL: "", RECH_CONNECT_URL: "", HOME: "/nonexistent-home" });
   expect(missing.code).toBe(1);
-  expect(missing.stderr).toContain("rech connect <url>");
-  expect(missing.stderr.indexOf("rech connect <url>")).toBeLessThan(missing.stderr.lastIndexOf("rech:"));
+  expect(missing.stderr).toContain("Which link?");
+  expect(missing.stderr).toContain("rech connect --file");
+  expect(missing.stderr).toContain("rech connect -");
   const nested = await runRech(["listener", "allow", "share"], env);
   expect(nested.code).toBe(1);
   expect(nested.stderr).toContain("rech listener allow <name> <profiles..>");
+  expect(nested.stderr.indexOf("rech listener allow")).toBeLessThan(nested.stderr.lastIndexOf("rech:"));
 });
 
 const L = (name: string, profiles: string[] | "*", publicUrl?: string) =>
