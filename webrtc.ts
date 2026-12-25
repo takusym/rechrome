@@ -399,7 +399,8 @@ export class WebrtcClient {
 
 // ---- client bridge: loopback HTTP in front of a WebrtcClient ----------------------------------
 export const BRIDGE_DIR = join(homedir(), ".rechrome", "bridges");
-export type BridgeInfo = { pid: number; port: number; key: string; signal: string; room: string };
+/** `reportsLost`: it answers `notReplayed` when the connection dropped after a request was sent. */
+export type BridgeInfo = { pid: number; port: number; key: string; signal: string; room: string; reportsLost?: boolean };
 const BRIDGE_IDLE_MS = Number(process.env.RECH_BRIDGE_IDLE_MS) || 15 * 60_000;
 
 export const bridgeFile = (token: string, dir = BRIDGE_DIR) => join(dir, `${roomOf(token)}.json`);
@@ -429,14 +430,15 @@ export async function runBridge(token: string, signal: string, opts: { dir?: str
     idleTimeout: 0,
     async fetch(req) {
       const url = new URL(req.url);
-      if (url.pathname === "/__bridge") return Response.json({ ok: true, connected: client.connected, pid: process.pid, room: roomOf(token), ...me });
+      if (url.pathname === "/__bridge") return Response.json({ ok: true, connected: client.connected, pid: process.pid, room: roomOf(token), reportsLost: true, ...me });
       if (req.headers.get("authorization") !== `Bearer ${key}`) return new Response("Unauthorized", { status: 401 });
       lastUsed = Date.now();
       try { await ensure(); }
       catch (error) { return Response.json({ status: 1, stdout: "", stderr: `[rech] WebRTC: ${error instanceof Error ? error.message : error}\n` }, { status: 502 }); }
       const body = ["GET", "HEAD"].includes(req.method) ? undefined : await req.text();
       try { return await client.request(req.method, url.pathname + url.search, body, req.headers.get("content-type") ?? undefined, req.signal); }
-      catch (error) { return Response.json({ status: 1, stdout: "", stderr: `[rech] WebRTC: ${error instanceof Error ? error.message : error}\n` }, { status: 502 }); }
+      // Sent, but not answered: it may have run, so only the client, which knows the command, may retry.
+      catch (error) { return Response.json({ status: 1, stdout: "", stderr: `[rech] WebRTC connection dropped after the command was sent; not replayed (${error instanceof Error ? error.message : error})\n`, notReplayed: true }, { status: 502 }); }
     },
   });
   const info: BridgeInfo = { pid: process.pid, port: server.port!, key, signal, room: roomOf(token) };
@@ -461,8 +463,8 @@ export async function liveBridge(token: string, dir = BRIDGE_DIR): Promise<(Brid
   const info = readBridge(token, dir);
   if (!info) return null;
   // Something else may hold a dead bridge's port by now: it must be the bridge for this room.
-  const body = await fetch(`http://127.0.0.1:${info.port}/__bridge`, { signal: AbortSignal.timeout(1000) }).then(r => r.ok ? r.json() : null, () => null) as { room?: string; pid?: number } | null;
-  if (body?.room === info.room && body.pid === info.pid) return { ...info, peer: peerVersionOf(body) };
+  const body = await fetch(`http://127.0.0.1:${info.port}/__bridge`, { signal: AbortSignal.timeout(1000) }).then(r => r.ok ? r.json() : null, () => null) as { room?: string; pid?: number; reportsLost?: boolean } | null;
+  if (body?.room === info.room && body.pid === info.pid) return { ...info, reportsLost: body.reportsLost === true, peer: peerVersionOf(body) };
   try { unlinkSync(bridgeFile(token, dir)); } catch {}
   return null;
 }

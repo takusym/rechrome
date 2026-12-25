@@ -429,6 +429,47 @@ export async function forwardViaClientDaemon(
   } as any);
 }
 
+const errorCode = (error: unknown) => String((error as { code?: unknown } | undefined)?.code ?? "");
+/** Nothing took the connection (both spellings bun has used), so the request never left. */
+const neverSent = (error: unknown) => ["ECONNREFUSED", "ConnectionRefused", "ENOENT", "FailedToOpenSocket"].includes(errorCode(error));
+const timedOut = (error: unknown) => (error as Error | undefined)?.name === "TimeoutError";
+/** The connection ended without a whole answer, so the command may have run. */
+const lostAfterSending = (error: unknown) => timedOut(error) || ["ECONNRESET", "ConnectionClosed", "EPIPE"].includes(errorCode(error));
+
+/**
+ * Send a /run request: through the client daemon when one is given, else straight to its URL. A
+ * command that may have run is never sent a second time, unless it only reads (isIdempotentCommand):
+ * the answer is then `notReplayed`, as the client daemon gives. Throws when the target can't be reached.
+ */
+export async function sendRun(req: ClientDaemonRunRequest, clientDaemon?: ClientDaemonInfo): Promise<Response> {
+  const idempotent = isIdempotentCommand(req.args);
+  // The whole body, so that a connection lost halfway through the answer counts as lost.
+  const whole = async (res: Response) => new Response(await res.text(), { status: res.status, headers: { "content-type": res.headers.get("content-type") || "application/json" } });
+  const lost = (error: unknown) => Response.json({
+    status: 1,
+    stdout: "",
+    stderr: `[rech] connection lost after dispatching non-idempotent command "${commandNameForError(req.args)}"; not replayed (${error instanceof Error ? error.message : String(error)})\n`,
+    notReplayed: true,
+  }, { status: 502 });
+  if (clientDaemon) {
+    try { return await whole(await forwardViaClientDaemon(clientDaemon, req)); }
+    catch (error) { if (!idempotent && !neverSent(error)) return lost(error); }
+  }
+  // No kept-alive connection for a command that must not repeat: HTTP clients may resend on a stale one.
+  const direct = async () => whole(await fetch(req.url, { method: req.method ?? "POST", headers: req.headers, body: req.body, keepalive: idempotent, signal: AbortSignal.timeout(req.timeoutMs ?? 70_000) }));
+  try {
+    const res = await direct();
+    // A WebRTC bridge lost its connection: a read may try again on a new one.
+    if (idempotent && res.status === 502 && (await res.clone().json().catch(() => null))?.notReplayed) return await direct();
+    return res;
+  } catch (error) {
+    if (!lostAfterSending(error)) throw error;
+    if (!idempotent) return lost(error);
+    if (timedOut(error)) throw error;
+    return await direct();
+  }
+}
+
 /** Stable identity cache entry hash helper. */
 export function identityCacheKey(cwd: string, profile?: string): string {
   return createHash("sha256").update(`${cwd}\0${profile ?? ""}`).digest("hex").slice(0, 16);

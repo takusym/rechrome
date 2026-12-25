@@ -19,7 +19,7 @@
 import { createHash } from "crypto";
 import { connect } from "net";
 import { maskAddresses, maskUrl, scrub } from "./audit.ts";
-import { daemonSessionSockets, sessionSocketCandidates, socketRequest } from "./fill-secret.ts";
+import { daemonSessionSockets, sessionSocketCandidates, socketRequest, wasSent } from "./fill-secret.ts";
 
 /**
  * RECH_CLOSE_TABS: what ending a session does to its tabs.
@@ -138,7 +138,8 @@ type SessionTarget = { socketRoot: string; session: string; cwd: string };
 /**
  * One CLI command on the session's live cliDaemon. `ended` when there is no live browser: no
  * socket, only stale ones, or the daemon hung up mid-command (closing a session's last tab ends
- * it before it answers). A timeout is an error: the session is there but not answering.
+ * it before it answers). A timeout is an error: the session is there but not answering. The command
+ * runs once at most: another socket is tried only when nothing was sent to the last one.
  */
 export async function runOnSession(target: SessionTarget, args: string[], opts: { json?: boolean; timeoutMs?: number } = {}): Promise<{ ended: true } | { ended: false; isError: boolean; text: string }> {
   const answer = await callSession(target, "run", { args: { _: args }, cwd: target.cwd, ...(opts.json ? { json: true } : {}) }, opts.timeoutMs);
@@ -160,6 +161,7 @@ async function callSession(target: SessionTarget, method: string, params: unknow
       const code = (e as NodeJS.ErrnoException).code;
       if (code === "ENOENT" || code === "ECONNREFUSED" || code === "ENOTSOCK") continue; // stale: try the next one
       if (e instanceof Error && e.message === "cliDaemon closed the connection") return { ended: true };
+      if (wasSent(e)) throw e;
       failure = e;
       continue;
     }

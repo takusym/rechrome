@@ -11,7 +11,7 @@
 //   - masks the value as *** in that command's output, and keeps masking it in every later
 //     output and served text file (snapshots echo input values, passwords included) for
 //     SECRET_MASK_TTL_MS.
-import { createHmac } from "crypto";
+import { createHmac, randomBytes } from "crypto";
 import { connect } from "net";
 import { readdirSync, readFileSync } from "fs";
 import { homedir } from "os";
@@ -318,29 +318,36 @@ export function daemonSessionSockets(session: string, env: Record<string, string
   return [...new Set(out)];
 }
 
-/** One request/response over a cliDaemon socket (newline-delimited JSON). */
+/** Whether a failed socketRequest had already sent its request, so the command may have run. */
+export const wasSent = (error: unknown): boolean => (error as { sent?: boolean } | undefined)?.sent === true;
+
+/** One request/response over a cliDaemon socket (newline-delimited JSON). An error says whether the
+ *  request was sent (wasSent): if it was, sending it again could run the command twice. */
 export function socketRequest(path: string, method: string, params: unknown, timeoutMs = 30_000): Promise<{ result?: any; error?: string }> {
   return new Promise((resolve, reject) => {
     const sock = connect(path);
-    let buf = "";
-    const timer = setTimeout(() => { sock.destroy(); reject(new Error("timeout")); }, timeoutMs);
+    let buf = "", sent = false;
+    const fail = (error: Error) => { clearTimeout(timer); reject(Object.assign(error, { sent })); };
+    const timer = setTimeout(() => { sock.destroy(); fail(new Error("timeout")); }, timeoutMs);
     sock.setEncoding("utf8"); // decode across chunk boundaries, not per chunk
-    sock.on("connect", () => sock.write(`${JSON.stringify({ id: 1, method, params })}\n`));
+    sock.on("connect", () => { sent = true; sock.write(`${JSON.stringify({ id: 1, method, params })}\n`); });
     sock.on("data", (d) => {
       buf += d;
       const nl = buf.indexOf("\n");
       if (nl < 0) return;
       clearTimeout(timer);
       sock.destroy();
-      try { resolve(JSON.parse(buf.slice(0, nl))); } catch { reject(new Error("unreadable cliDaemon response")); }
+      try { resolve(JSON.parse(buf.slice(0, nl))); } catch { fail(new Error("unreadable cliDaemon response")); }
     });
-    sock.on("error", (e) => { clearTimeout(timer); reject(e); });
-    sock.on("close", () => { clearTimeout(timer); reject(new Error("cliDaemon closed the connection")); });
+    sock.on("error", fail);
+    sock.on("close", () => fail(new Error("cliDaemon closed the connection")));
   });
 }
 
-/** Run a run-code function on the session's live browser over its cliDaemon socket (no child argv). */
-export async function runCodeOnSession(opts: { socketRoot: string; session: string; cwd: string; code: string; json?: boolean; timeoutMs?: number }): Promise<{ isError: boolean; text: string }> {
+/** Run a run-code function on the session's live browser over its cliDaemon socket (no child argv).
+ *  The code runs once at most: another socket is tried only when nothing was sent to the last one,
+ *  unless `readOnly` says that running it again does no harm. */
+export async function runCodeOnSession(opts: { socketRoot: string; session: string; cwd: string; code: string; json?: boolean; timeoutMs?: number; readOnly?: boolean }): Promise<{ isError: boolean; text: string }> {
   const candidates = [...new Set([...sessionSocketCandidates(opts.socketRoot, opts.session), ...daemonSessionSockets(opts.session)])];
   if (!candidates.length) throw new Error("no browser is open in this session; run `rech open <url>` first");
   const errors: string[] = [];
@@ -349,7 +356,9 @@ export async function runCodeOnSession(opts: { socketRoot: string; session: stri
     try {
       reply = await socketRequest(path, "run", { args: { _: ["run-code", opts.code] }, cwd: opts.cwd, ...(opts.json ? { json: true } : {}) }, opts.timeoutMs);
     } catch (e) {
-      errors.push(e instanceof Error ? e.message : String(e)); // stale socket: try the next one
+      const message = e instanceof Error ? e.message : String(e);
+      if (wasSent(e) && !opts.readOnly) throw new Error(`could not reach this session's browser (${message}); it may have run this already, so it was not repeated`);
+      errors.push(message); // stale socket: try the next one
       continue;
     }
     if (reply.error) throw new Error(reply.error);
@@ -359,13 +368,48 @@ export async function runCodeOnSession(opts: { socketRoot: string; session: stri
   throw new Error(`could not reach this session's browser (${errors.join("; ")}); run \`rech open <url>\` first`);
 }
 
-/** Run a plain CLI command (e.g. tab-list, tab-select) on the session's browser over its socket. */
+// New for every probe, so no text of a page can pass for its answer.
+const probeMark = () => `RECH-PROBE-${randomBytes(12).toString("hex")}:`;
+
+/**
+ * Run a READ-ONLY run-code function without the settle wait. The cliDaemon waits at least a second
+ * after run-code returns, for the page to react to it; a function that only reads causes nothing to
+ * wait for. That wait is skipped when the code throws, so the result travels in an error, and comes
+ * back in the shape runCodeOnSession gives in json mode. The thrown text can hold a password: it is
+ * unwrapped here and never passed on, whole or in part.
+ */
+export async function runProbeOnSession(opts: { socketRoot: string; session: string; cwd: string; code: string; timeoutMs?: number }): Promise<{ isError: boolean; text: string }> {
+  const mark = probeMark();
+  const code = `async page => {
+  const out = await (${opts.code})(page);
+  throw new Error(${JSON.stringify(mark)} + JSON.stringify(out));
+}`;
+  return unwrapProbe(await runCodeOnSession({ ...opts, code, json: true, readOnly: true }), mark);
+}
+
+export function unwrapProbe(reply: { isError: boolean; text: string }, mark: string): { isError: boolean; text: string } {
+  if (!reply.isError) return reply;
+  let error = reply.text;
+  try { const parsed = JSON.parse(reply.text); if (typeof parsed?.error === "string") error = parsed.error; } catch {} // `### Error` text otherwise
+  const at = error.indexOf(mark);
+  if (at < 0) return reply; // the code's own error
+  // One line of JSON; the cliDaemon may append other errors of the page after it.
+  const result = error.slice(at + mark.length).split("\n", 1)[0]!;
+  try { JSON.parse(result); } catch { return { isError: true, text: "the browser's answer could not be read" }; }
+  return { isError: false, text: JSON.stringify({ result }) };
+}
+
+/** Run a plain CLI command (e.g. tab-list, tab-select) on the session's browser over its socket,
+ *  once at most. */
 export async function runCliOnSession(opts: { socketRoot: string; session: string; cwd: string }, cliArgs: string[]): Promise<{ isError: boolean; text: string }> {
   const candidates = [...new Set([...sessionSocketCandidates(opts.socketRoot, opts.session), ...daemonSessionSockets(opts.session)])];
   for (const path of candidates) {
     let reply: { result?: any; error?: string };
     try { reply = await socketRequest(path, "run", { args: { _: cliArgs }, cwd: opts.cwd }); }
-    catch { continue; }
+    catch (e) {
+      if (wasSent(e)) throw new Error(`this session's browser did not answer (${e instanceof Error ? e.message : String(e)}); it may have run this already, so it was not repeated`);
+      continue;
+    }
     if (reply.error) throw new Error(reply.error);
     const r = reply.result;
     return { isError: !!r?.isError, text: typeof r === "string" ? r : typeof r?.text === "string" ? r.text : "" };
@@ -465,7 +509,7 @@ export function buildReadCode(ref: string, allowDomains: string[]): string {
 
 /** Read the field on the session's live browser. The returned value must never be logged. */
 export async function readSecretOnSession(opts: { socketRoot: string; session: string; cwd: string; ref: string; allowDomains: string[] }): Promise<{ host: string; value: string }> {
-  const { isError, text } = await runCodeOnSession({ ...opts, code: buildReadCode(opts.ref, opts.allowDomains), json: true });
+  const { isError, text } = await runProbeOnSession({ ...opts, code: buildReadCode(opts.ref, opts.allowDomains) });
   // Pass on only the messages this code writes itself (they hold the host, never the value).
   if (isError) throw new Error(text.match(/read-secret refused: [^\n]*/)?.[0] ?? (/no browser is open|could not reach/.test(text) ? text.trim().split("\n")[0]! : "read-secret: could not read the field (is the ref from a fresh rech snapshot?)"));
   let raw: unknown;
@@ -604,7 +648,7 @@ export async function readStorageOnSession(opts: { socketRoot: string; session: 
   }
   let last = "";
   for (let attempt = 0; attempt < 3; attempt++) {
-    const { isError, text } = await runCodeOnSession({ socketRoot: opts.socketRoot, session: opts.session, cwd: opts.cwd, code: buildReadStorageCode(opts.area, opts.key, opts.path, opts.allowDomains), json: true });
+    const { isError, text } = await runProbeOnSession({ socketRoot: opts.socketRoot, session: opts.session, cwd: opts.cwd, code: buildReadStorageCode(opts.area, opts.key, opts.path, opts.allowDomains) });
     if (!isError) {
       let raw: unknown;
       try { raw = JSON.parse(text).result; } catch { raw = text.match(/### Result\n([^\n]*)/)?.[1]; }
@@ -705,7 +749,7 @@ export function buildReadCookieCode(name: string, domain: string, allowDomains: 
 }
 
 export async function readCookieOnSession(opts: { socketRoot: string; session: string; cwd: string; name: string; domain: string; allowDomains: string[] }): Promise<{ domain: string; value: string }> {
-  const { isError, text } = await runCodeOnSession({ ...opts, code: buildReadCookieCode(opts.name, opts.domain, opts.allowDomains), json: true });
+  const { isError, text } = await runProbeOnSession({ ...opts, code: buildReadCookieCode(opts.name, opts.domain, opts.allowDomains) });
   if (isError) throw new Error(text.match(/read-cookie(?: refused)?: [^\n]*/)?.[0] ?? (/no browser is open|could not reach/.test(text) ? text.trim().split("\n")[0]! : "read-cookie: could not read the cookie"));
   let raw: unknown;
   try { raw = JSON.parse(text).result; } catch { raw = text.match(/### Result\n([^\n]*)/)?.[1]; }
@@ -937,7 +981,7 @@ const PASSWORD_VALUES_CODE = `async page => {
  * coverage is incomplete (a frame could not be read), so the caller can fail closed.
  */
 export async function passwordValuesOnSession(opts: { socketRoot: string; session: string; cwd: string }): Promise<string[]> {
-  const { isError, text } = await runCodeOnSession({ ...opts, code: PASSWORD_VALUES_CODE, json: true });
+  const { isError, text } = await runProbeOnSession({ ...opts, code: PASSWORD_VALUES_CODE });
   if (isError) throw new Error("password scan failed");
   const { values, failedFrames } = parseScanResult(text);
   if (failedFrames) throw new Error(`password scan could not read ${failedFrames} frame(s)`);

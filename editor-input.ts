@@ -1,10 +1,15 @@
 // Normalize text operands before any forwarding layer can reinterpret them as options.
 // All offsets in -- separated input belong to the editor, including session-shaped strings.
-import yargs from "yargs";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { UploadResult } from "./scoped-upload.ts";
+
+// Loaded on first use: most commands build no parser, and loading yargs would slow every one of them.
+export function yargs(argv: string[]) {
+  const loaded = require("yargs"); // its function, or its module once bundled
+  return ((loaded.default ?? loaded) as typeof import("yargs").default)(argv);
+}
 
 export function sessionArgs(argv: readonly string[]) {
   const options: string[] = [], args: string[] = [];

@@ -214,6 +214,10 @@ Hard-won notes — a source edit not taking effect at runtime is almost always o
   (never TCC-guarded), not Local State. Reproduce with a throwaway LaunchAgent on another port and a fake
   `HOME` (symlink its `Library/Application Support/Google/Chrome` to the real one); never bind 13775.
   See `docs/macos-daemon.md`.
+- **serve sends most browser commands to the session's cliDaemon itself** (`cli-direct.ts`), without
+  starting the bundled CLI. That CLI stays the reference: `cli-direct.test.ts` runs both and compares
+  what is sent and printed, so run it after refreshing `vendor-src/`. A command that was sent is never
+  sent again, by any path: not to a second socket, not through the CLI, not by the client.
 - **A daemon (`serve`) change needs the daemon restarted** (`oxmgr restart rechrome`) to take
   effect; the daemon runs the `serve` source directly (no build step). Restarting it does not touch
   Chrome or live browser sessions.

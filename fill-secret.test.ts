@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
   SecretMasker, base32Decode, buildFillCode, daemonSessionSockets, domainGlobToRegExp, fillSecretWireArgs, hostAllowed,
-  hasSnapshot, maskPasswordLines, parseScanResult, withholdSnapshots,
+  hasSnapshot, maskPasswordLines, parseScanResult, passwordValuesOnSession, withholdSnapshots,
   parseDotenv, parseFillSecretArgs, parseFillSecretWire, readSecretSource, sessionSocketCandidates, totpCode, totpWaitMs,
 } from "./fill-secret.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { createServer } from "net";
 import { tmpdir } from "os";
 import { join } from "path";
 import { authorizeProfileRequest } from "./listeners.ts";
@@ -203,4 +204,36 @@ test("values shorter than MIN_MASK_LENGTH are never masked (a '1' would corrupt 
   expect(m.mask("team T011 ref e137")).toBe("team T011 ref e137");
   m.add("123456");
   expect(m.mask("code 123456")).toBe("code ***");
+});
+
+// The cliDaemon waits a second or more after run-code returns, and not when it throws: the scan
+// runs after every snapshot, so it reports by throwing. The stand-in runs the code it is sent.
+test.skipIf(process.platform === "win32")("the password scan never returns from run-code, and fails closed", async () => {
+  const root = mkdtempSync(join(tmpdir(), "rech-scan-"));
+  let frames: Array<() => string[]> = [], returned = 0, appended = "";
+  const page = { frames: () => frames.map(read => ({ $$eval: async () => read() })) };
+  const server = createServer(sock => sock.once("data", async d => {
+    const { params } = JSON.parse(String(d));
+    let result;
+    try { await (0, eval)(`(${params.args._[1]})`)(page); returned++; result = { text: "{}" }; }
+    catch (e) { result = { isError: true, text: JSON.stringify({ isError: true, error: String(e) + appended }) }; }
+    sock.end(`${JSON.stringify({ id: 1, result })}\n`);
+  }));
+  await new Promise<void>(r => server.listen(join(root, "0a1b2c3d.sock"), r));
+  const scan = () => passwordValuesOnSession({ socketRoot: root, session: "0a1b2c3d", cwd: root });
+  const failure = () => scan().then(() => "", e => String(e));
+  try {
+    frames = [() => ['q"uo\\te\nline', ""], () => ["in-an-iframe"]];
+    expect(await scan()).toEqual(['q"uo\\te\nline', "in-an-iframe"]);
+    appended = "\n\nError: a rejection of the page"; // the cliDaemon adds these after the error
+    expect(await scan()).toEqual(['q"uo\\te\nline', "in-an-iframe"]);
+    expect(returned).toBe(0);
+    // A frame that can't be read, or an error in place of the answer (an open dialog): no values,
+    // and an error message that holds none either.
+    frames = [() => ["hunter2-canary"], () => { throw new Error("detached"); }];
+    expect(await failure()).toContain("could not read 1 frame(s)");
+    expect(await failure()).not.toContain("hunter2");
+    page.frames = () => { throw new Error("a dialog is open hunter2-canary"); };
+    expect(await failure()).toBe("Error: password scan failed");
+  } finally { server.close(); rmSync(root, { recursive: true, force: true }); }
 });

@@ -71,7 +71,7 @@ const SPECIAL: [&str; 13] = ["audio", "read-cookie", "read-storage", "read-secre
 ///
 /// rechrome.ts sends the request through a persistent client daemon it
 /// starts (client-daemon.ts) unless RECH_NO_CLIENT_DAEMON=1, and directly
-/// where that daemon cannot start. The binary sends it itself, as that
+/// on loopback or where that daemon cannot start. The binary sends it itself, as that
 /// fallback does, and starts no client daemon: the daemon's answer reaches
 /// run() the same either way (the "through the client daemon" cases). Where
 /// the connection fails after the request, rechrome.ts words it as its
