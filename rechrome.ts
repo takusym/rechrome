@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { commandFirst, editorWire, operandIndex, parseEditor, pasteHelp, sessionArgs as splitSessionArgs } from "./editor-input.ts";
+import { commandFirst, editorWire, operandIndex, parseEditor, pasteHelp, sessionArgs as splitSessionArgs, yargs } from "./editor-input.ts";
 import { uploadParts, dropParts, UPLOAD_USAGE, DROP_USAGE, describeUploadPolicy, parseUploadTypes, parseByteSize, validateUploadPolicy, type UploadPayload } from "./scoped-upload.ts";
 import { readListeners, writeListeners as writeListenersFile, listenerAddress, listenerUrl, isLoopback, normalizePrefix, normalizePublicUrl, serviceUrl, allowProfiles, denyProfiles, rotateListenerKey, setPublicUrl, canonicalProfileKeys, planProfileRemoval, parseIceUrl, iceLabel, rtcListeners, shareRtcListeners, defaultRtcListener, DEFAULT_RTC, DEFAULT_RTC_NOTE, LEGACY_RTC, type IceServer, type Listener, type ListenerConfig, type RtcListener } from "./listeners.ts";
 import { recordHoldMs } from "./record.ts";
@@ -8,13 +8,12 @@ import { runAudioStreamCommand } from "./audio-stream-client.ts";
 import { runAudioCommand } from "./audio-bridge-client.ts";
 
 import { file } from "bun";
-import yargs from "yargs";
 import { readExtensionTokenFromProfile } from "./extension-token.ts";
 import { redact } from "./redact.ts";
 import { FORMS_USAGE, parseFormsArgs, TRIAL_USAGE, parseTrialArgs, trialWireArgs } from "./forms.ts";
 import { READ_COOKIE_USAGE, parseReadCookieArgs, readCookieWireArgs, READ_STORAGE_USAGE, parseReadStorageArgs, readStorageWireArgs, READ_SECRET_USAGE, parseReadSecretArgs, readSecretWireArgs, READ_HEADERS_USAGE, parseReadHeadersArgs, readHeadersWireArgs, FILL_SECRET_USAGE, SECRET_MASK, parseFillSecretArgs, fillSecretWireArgs, readSecretSource, totpCode, totpWaitMs } from "./fill-secret.ts";
 import { NETWORK_USAGE, parseNetworkArgs, networkWireArgs } from "./network.ts";
-import { runClientDaemon, spawnClientDaemon, forwardViaClientDaemon } from "./client-daemon.ts";
+import { runClientDaemon, spawnClientDaemon, sendRun, postRun, isLoopbackUrl } from "./client-daemon.ts";
 import { compareVersions, daemonVersionNotice, isOlder, peerVersionOf, versionFields, versionOrder, type DaemonPlace, type PeerVersion } from "./peer-version.ts";
 import { parseDurationMs } from "./session-tabs.ts";
 import { createHash, randomBytes } from "crypto";
@@ -1525,11 +1524,8 @@ async function listProfiles(): Promise<void> {
     try {
       const { key, protocol, host, port } = parseUrl(url);
       // tab-list only inspects this worktree's existing session; never opens Chrome.
-      const response = await fetch(serviceUrl(url, "run"), {
-        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-        body: JSON.stringify({ args: ["tab-list"], identity: { ...identity, profile: p.selector }, env: {} }),
-        signal: AbortSignal.timeout(5000),
-      });
+      const response = await postRun(serviceUrl(url, "run"), { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+        JSON.stringify({ args: ["tab-list"], identity: { ...identity, profile: p.selector }, env: {} }), 5000);
       if (!response.ok) return "Registered / unknown";
       const result = await response.json() as { status: number; stdout: string; stderr: string };
       if (result.status === 0 && !/### Error|not open|not connected/i.test(result.stdout + result.stderr)) return "Connected";
@@ -2108,32 +2104,28 @@ async function callServe(
   const runBody = JSON.stringify({ args, identity: { key: identity.key, label: identity.label, profile: identity.profile }, env, ...(upload ? { upload } : {}), ...(secret ? { secret } : {}), ...versionFields(rechromeVersion()) });
   const runHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${key}` };
   const webrtcTarget = webrtcTargets.get(url);
+  // The client daemon keeps a remote connection warm. On loopback there is nothing to keep warm: the
+  // target is the daemon on this machine, a tunnel, or a WebRTC bridge, itself the kept connection
+  // (one from before bridges said when a command was lost still goes through the client daemon).
+  const viaClientDaemon = webrtcTarget ? !webrtcTarget.reportsLost : !isLoopbackUrl(url);
   const doFetch = async (): Promise<Response> => {
-    if (process.env.RECH_NO_CLIENT_DAEMON !== "1") {
-      try {
-        const daemon = await spawnClientDaemon(selfCommand());
-        return await forwardViaClientDaemon(daemon, {
-          url: serviceUrl(url, "run"),
-          method: "POST",
-          headers: runHeaders,
-          body: runBody,
-          args,
-          ...(webrtcTarget ? { webrtc: { ...webrtcTarget, path: "/run" } } : {}),
-          timeoutMs: runTimeoutMs,
-        });
-      } catch {
-        // Fall through to direct fetch when the local client daemon cannot start.
-      }
-    }
-    return fetch(serviceUrl(url, "run"), {
+    // One plain request, its errors as they are: what the Rust client does (rs/src/client.rs).
+    if (process.env.RECH_NO_CLIENT_DAEMON === "1")
+      return postRun(serviceUrl(url, "run"), runHeaders, runBody, runTimeoutMs);
+    // Sent directly when the local client daemon cannot start.
+    const clientDaemon = viaClientDaemon ? await spawnClientDaemon(selfCommand()).catch(() => undefined) : undefined;
+    return sendRun({
+      url: serviceUrl(url, "run"),
       method: "POST",
       headers: runHeaders,
       // dataDir is a client-local path; the daemon (possibly remote) only needs the session identity.
       // `secret` (fill-secret only) rides in its own field so it is never part of the logged args.
       body: runBody,
+      args,
+      ...(webrtcTarget ? { webrtc: { token: webrtcTarget.token, signal: webrtcTarget.signal, path: "/run" } } : {}),
       // A timed `record --seconds N` holds the request for N seconds before it answers.
-      signal: AbortSignal.timeout(runTimeoutMs),
-    });
+      timeoutMs: runTimeoutMs,
+    }, clientDaemon);
   };
   const res = await doFetch().catch(async (e) => {
     if (throwOnFailure) throw new Error("Cannot reach the rechrome daemon. Check that it is running.");
@@ -5219,7 +5211,8 @@ const selfCommand = () => [process.execPath, Bun.main];
  * URL comes back unchanged. Everything downstream then speaks plain HTTP.
  */
 const bridgedUrls = new Map<string, string>(); // bridged URL → the share's signal host
-const webrtcTargets = new Map<string, { token: string; signal: string }>(); // bridged/direct URL → raw WebRTC target
+// bridged/direct URL → raw WebRTC target; reportsLost: its bridge says when a sent command was lost
+const webrtcTargets = new Map<string, { token: string; signal: string; reportsLost: boolean }>();
 
 /**
  * RECHROME_URL may address one of this machine's own scoped listeners directly (e.g. its tailnet
@@ -5263,7 +5256,7 @@ export async function transportUrl(url: string, options: { preserveListener?: bo
   new URL(url).searchParams.forEach((v, k) => bridged.searchParams.set(k, v));
   bridged.hash = `key=${info.key}`;
   bridgedUrls.set(bridged.toString(), new URL(parts.origin).host);
-  webrtcTargets.set(bridged.toString(), { token: parts.token, signal: parts.origin });
+  webrtcTargets.set(bridged.toString(), { token: parts.token, signal: parts.origin, reportsLost: info.reportsLost === true });
   return bridged.toString();
 }
 

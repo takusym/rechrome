@@ -43,3 +43,4 @@ audio-stream-server.js
 network.js
 client-daemon.js
 /ui/dist
+cli-direct.js

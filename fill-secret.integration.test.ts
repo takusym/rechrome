@@ -18,6 +18,8 @@ const SEED = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const AUTOFILL = "AUTOFILL-c4n4ry-9e1";
 // A password whose "show password" toggle made it type=text; only its name marks it.
 const REVEALED = "REVEALED-c4n4ry-5b2";
+// One inside a cross-origin iframe, with characters that need escaping on the way back.
+const FRAMED = 'FRAMED-c4n4ry"\\é-3d8';
 
 // Compare field contents by checksum: an eval naming the value would itself put it in the log.
 const HASH_JS = "[...v].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)";
@@ -41,6 +43,10 @@ test.skipIf(!hasBrowser)("fill-secret fills the page and leaks the value nowhere
   // The login page embeds a cross-origin iframe ("localhost" is another host than "127.0.0.1").
   const page = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (req) => new Response(new URL(req.url).pathname === "/frame"
     ? `<!doctype html><label>Evil <input id=evil></label>`
+    : new URL(req.url).pathname === "/framed"
+    ? `<!doctype html><title>framed</title><iframe src="http://localhost:${new URL(req.url).port}/framed-login"></iframe>`
+    : new URL(req.url).pathname === "/framed-login"
+    ? `<!doctype html><label>Inner word <input id=fpw type=password></label><script>document.getElementById("fpw").value = ${JSON.stringify(FRAMED)}</script>`
     : new URL(req.url).pathname === "/autofill"
     // Set by script, like autofill: not in the markup. A neutral label, so only the live scan
     // (not the label-based fallback) can catch it.
@@ -51,7 +57,7 @@ test.skipIf(!hasBrowser)("fill-secret fills the page and leaks the value nowhere
     : `<!doctype html><title>login</title><form onsubmit="event.preventDefault();document.title='submitted'">` +
       `<label>Password <input id=pw type=password></label><label>Code <input id=code></label><button>Log in</button></form>` +
       `<iframe src="http://localhost:${new URL(req.url).port}/frame"></iframe>`,
-    { headers: { "content-type": "text/html" } }) });
+    { headers: { "content-type": "text/html; charset=utf-8" } }) });
   const reserve = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
   const port = reserve.port!;
   reserve.stop(true);
@@ -143,6 +149,12 @@ test.skipIf(!hasBrowser)("fill-secret fills the page and leaks the value nowhere
     const pngSnap = await rech(["snapshot", "--filename=leak.png"]);
     expect(pngSnap.out).not.toContain(AUTOFILL);
 
+    // So is one in an iframe of another site.
+    const framedNav = await rech(["goto", `http://127.0.0.1:${page.port}/framed`]);
+    const framedSnap = await rech(["snapshot"]);
+    expect(framedSnap.out).toMatch(/textbox "Inner word"[^\n]*: ["']?\*\*\*/);
+    expect(framedNav.out + framedSnap.out).not.toContain("FRAMED-c4n4ry");
+
     for (const out of [opened, refused, framed, filled, totp, snap].map(r => r.out)) {
       expect(out).not.toContain(CANARY);
       expect(out).not.toContain(SEED);
@@ -154,9 +166,10 @@ test.skipIf(!hasBrowser)("fill-secret fills the page and leaks the value nowhere
     expect(log).not.toContain(SEED);
     expect(log).not.toContain(AUTOFILL);
     expect(log).not.toContain(REVEALED);
+    expect(log).not.toContain("FRAMED-c4n4ry");
     // Nothing on disk: daemon home (snapshots, downloads), the client's project dir, the browser profile.
     for (const dir of [home, work, udd]) expect(await grepTree(dir, CANARY)).toEqual([]);
-    for (const dir of [home, work]) for (const v of [AUTOFILL, REVEALED]) expect(await grepTree(dir, v)).toEqual([]);
+    for (const dir of [home, work]) for (const v of [AUTOFILL, REVEALED, "FRAMED-c4n4ry"]) expect(await grepTree(dir, v)).toEqual([]);
   } finally {
     await rech(["close"]).catch(() => {});
     serve.kill();

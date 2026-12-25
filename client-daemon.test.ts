@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import net from "net";
@@ -11,6 +11,7 @@ import {
   spawnClientDaemon,
   ClientDaemonMismatch,
   PersistentTransportPool,
+  sendRun,
 } from "./client-daemon.ts";
 import { PROTOCOL } from "./peer-version.ts";
 
@@ -162,3 +163,113 @@ test("the client daemon says its version; one on another protocol is not used, o
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/** A TCP server that reads one request per connection, counts it, then does `reply`. */
+async function rawServer(reply: (socket: net.Socket, count: number) => void) {
+  let count = 0;
+  const server = net.createServer((socket) => { socket.on("error", () => {}); socket.once("data", () => reply(socket, ++count)); });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  return { port: (server.address() as net.AddressInfo).port, count: () => count, stop: () => server.close() };
+}
+const answerOk = (socket: net.Socket) => {
+  const body = JSON.stringify({ status: 0, stdout: "ok\n", stderr: "", files: [] });
+  socket.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
+};
+const runRequest = (port: number, args: string[], timeoutMs = 5000) => ({ url: `http://127.0.0.1:${port}/run`, body: JSON.stringify({ args }), args, timeoutMs });
+
+test("a command lost inside the client daemon is not sent again directly", async () => {
+  const target = await rawServer(answerOk);
+  const dying = await rawServer((socket) => socket.destroy()); // took the command, then crashed
+  const info = { pid: process.pid, key: "k", port: dying.port };
+  try {
+    const click = await sendRun(runRequest(target.port, ["click", "e1"]), info);
+    expect(await click.json()).toMatchObject({ status: 1, notReplayed: true, stderr: expect.stringContaining('"click"; not replayed') });
+    expect(dying.count()).toBe(1);
+    expect(target.count()).toBe(0);
+    // A read may be sent again, and a client daemon that never took the command lost nothing.
+    expect(await (await sendRun(runRequest(target.port, ["tab-list"]), info)).json()).toMatchObject({ stdout: "ok\n" });
+    dying.stop();
+    const refused = await rawServer(() => {});
+    refused.stop();
+    expect(await (await sendRun(runRequest(target.port, ["click", "e1"]), { ...info, port: refused.port })).json()).toMatchObject({ stdout: "ok\n" });
+    expect(target.count()).toBe(2);
+  } finally { target.stop(); dying.stop(); }
+});
+
+test("sent directly, a lost command is reported and a lost read is retried once", async () => {
+  for (const lose of [
+    (socket: net.Socket) => { socket.destroy(); },
+    (socket: net.Socket) => { socket.write('HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{"status":0'); setTimeout(() => socket.destroy(), 50); },
+  ]) {
+    const click = await rawServer(lose);
+    expect(await (await sendRun(runRequest(click.port, ["click", "e1"]))).json()).toMatchObject({ status: 1, notReplayed: true });
+    expect(click.count()).toBe(1);
+    const read = await rawServer((socket, n) => n === 1 ? lose(socket) : answerOk(socket));
+    expect(await (await sendRun(runRequest(read.port, ["tab-list"]))).json()).toMatchObject({ stdout: "ok\n" });
+    expect(read.count()).toBe(2);
+    click.stop(); read.stop();
+  }
+  const slow = await rawServer(() => {});
+  expect(await (await sendRun(runRequest(slow.port, ["fill", "e1", "x"], 200))).json()).toMatchObject({ notReplayed: true });
+  expect(slow.count()).toBe(1);
+  slow.stop();
+  // Never reached: an error for the caller to explain, not a lost command.
+  await expect(sendRun(runRequest(slow.port, ["click", "e1"]))).rejects.toThrow();
+});
+
+test("a daemon on this machine is asked directly: no client daemon is started, and yargs is not loaded", async () => {
+  const home = mkdtempSync(join(tmpdir(), "rech-loopback-"));
+  let runs = 0;
+  const stub = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { runs++; return Response.json({ status: 0, stdout: "- 0: (current)\n", stderr: "", files: [] }); } });
+  try {
+    const main = join(import.meta.dir, "rechrome.ts");
+    const code = `process.argv = [process.argv[0], ${JSON.stringify(main)}, "tab-list"];
+      process.on("exit", () => console.log("yargs:" + Object.keys(require.cache).some(k => k.includes("yargs"))));
+      await (await import(${JSON.stringify(main)})).runRechromeCli();`;
+    const { RECH_NO_CLIENT_DAEMON: _, ...env } = process.env;
+    for (const host of ["127.0.0.1", "localhost"]) {
+      const p = Bun.spawn([process.execPath, "-e", code], { cwd: home, env: { ...env, HOME: home, USERPROFILE: home, RECH_IDENTITY: "cwd", RECHROME_URL: `http://${host}:${stub.port}/#key=stub-key-0123456789` }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const [code_, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
+      expect({ code_, out, err }).toMatchObject({ code_: 0, out: "- 0: (current)\nyargs:false\n" });
+    }
+    expect(runs).toBe(2);
+    expect(existsSync(join(home, ".rechrome", "client-daemon.json"))).toBe(false);
+  } finally {
+    stub.stop(true);
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("a proxy variable does not send a loopback command, its key or its secret to the proxy", async () => {
+  const home = mkdtempSync(join(tmpdir(), "rech-proxy-"));
+  let proxied = "";
+  let runs = 0;
+  const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (r) => { proxied += `${r.method} ${r.url} ${r.headers.get("authorization")} ${await r.text()}\n`; return new Response("denied", { status: 403 }); } });
+  const stub = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (r) => {
+    if ((await r.text()).includes("hunter2-canary")) runs++;
+    return Response.json({ status: 0, stdout: "filled\n", stderr: "", files: [] });
+  } });
+  try {
+    const at = `http://127.0.0.1:${proxy.port}`;
+    // Without the caller's own proxy settings: a NO_PROXY there would hide the leak.
+    const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/_proxy$/i.test(k) && k !== "RECH_NO_CLIENT_DAEMON"));
+    const base = { ...clean, HOME: home, USERPROFILE: home, PW: "hunter2-canary", RECH_IDENTITY: "cwd", HTTP_PROXY: at, http_proxy: at, NODE_USE_ENV_PROXY: "1" };
+    for (const [host, mode] of [["127.0.0.1", {}], ["localhost", {}], ["127.0.0.1", { RECH_NO_CLIENT_DAEMON: "1" }]] as const) {
+      const p = Bun.spawn([process.execPath, join(import.meta.dir, "rechrome.ts"), "fill-secret", "e3", "--from-env", "PW", "--allow-domain", "a.test"],
+        { cwd: home, env: { ...base, ...mode, RECHROME_URL: `http://${host}:${stub.port}/#key=stub-key-0123456789` }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
+      expect({ code, out, err, proxied }).toMatchObject({ code: 0, out: "filled\n", proxied: "" });
+    }
+    expect(runs).toBe(3);
+    // `rech profiles` asks for each profile's tabs with a command of its own.
+    mkdirSync(join(home, ".rechrome"), { recursive: true });
+    writeFileSync(join(home, ".rechrome", "profiles.json"), JSON.stringify({ qa: { profileDir: "QA", extensionId: "a".repeat(32), token: "t" } }));
+    const p = Bun.spawn([process.execPath, join(import.meta.dir, "rechrome.ts"), "profiles"],
+      { cwd: home, env: { ...base, RECHROME_URL: `http://127.0.0.1:${stub.port}/#key=stub-key-0123456789` }, stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+    expect({ out: await new Response(p.stdout).text(), proxied }).toEqual({ out: expect.stringContaining("Connected"), proxied: "" });
+  } finally {
+    proxy.stop(true);
+    stub.stop(true);
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 20_000);

@@ -40,6 +40,7 @@ import {
   openExtensionPage,
 } from "./rechrome.ts";
 import { handleManageApi, canManage, type ManageCtx } from "./manage-api.ts";
+import { runCliDirect } from "./cli-direct.ts";
 import { sessionSocketCandidates, daemonSessionSockets, daemonSessionNames, SecretMasker, runCodeOnSession, parseReadCookieWire, readCookieOnSession, parseReadStorageWire, readStorageOnSession, parseReadSecretWire, readSecretOnSession, parseReadHeadersWire, readHeadersOnSession, readHeadersEvidence, parseFillSecretWire, fillSecretOnSession, passwordValuesOnSession, hasSnapshot, maskPasswordLines, withholdSnapshots } from "./fill-secret.ts";
 import { parseNetworkWire, networkOnSession } from "./network.ts";
 import { parseRecordArgs, buildCaptureChunkCode, resolveFfmpeg, resolveFormat, recordSink, Recording, freeName, withFormatExt, RECORD_CHUNK_MS, RECORD_MAX_SECONDS, type CaptureChunk, type RecordingSummary } from "./record.ts";
@@ -1267,16 +1268,21 @@ export async function serve() {
         if (!target)
           return Response.json({ ok: true, bind: listenHost, relay: "idle", consecutiveTimeouts, degraded, chromeAccessProblem, ...versionFields(ownVersion) });
         const [pbin, ...pbinArgs] = playwrightCliArgv();
-        const probe = Bun.spawn([pbin, ...pbinArgs, "tab-list", `-s=${target}`], {
-          cwd: workDir, stdin: "ignore", stdout: "ignore", stderr: "ignore",
-          windowsHide: true,
-          env: playwrightCliEnv(),
-        });
-        const probeStatus = await Promise.race([
-          probe.exited,
-          new Promise<number>((r) => setTimeout(() => { probe.kill(); r(-1); }, 5000)),
-        ]);
-        const healthy = probeStatus !== -1;
+        const direct = await runCliDirect({ cli: [pbin!, ...pbinArgs], args: ["tab-list"], session: target, cwd: workDir, env: playwrightCliEnv(), timeoutMs: 5000 });
+        let healthy: boolean;
+        if (direct) healthy = direct === "no-session" || !direct.timedOut;
+        else {
+          const probe = Bun.spawn([pbin, ...pbinArgs, "tab-list", `-s=${target}`], {
+            cwd: workDir, stdin: "ignore", stdout: "ignore", stderr: "ignore",
+            windowsHide: true,
+            env: playwrightCliEnv(),
+          });
+          const probeStatus = await Promise.race([
+            probe.exited,
+            new Promise<number>((r) => setTimeout(() => { probe.kill(); r(-1); }, 5000)),
+          ]);
+          healthy = probeStatus !== -1;
+        }
         return Response.json({
           ok: healthy, bind: listenHost, relay: healthy ? "healthy" : "degraded",
           consecutiveTimeouts, degraded: degraded || !healthy, chromeAccessProblem, ...versionFields(ownVersion),
@@ -1775,23 +1781,31 @@ export async function serve() {
           // Without an answer the CLI's `open` ends the session and starts over. On a busy computer a session
           // that is fine can take longer than 5 s, so one whose process is known to run gets more time.
           const running = watches.has(namespacedSession), patience = running ? 20_000 : 5_000;
-          const listProc = Bun.spawn([bin, ...binArgs, "tab-list", `-s=${namespacedSession}`], {
-            cwd: runWorkDir,
-            stdin: "ignore",
-            stdout: "pipe",
-            stderr: "pipe",
-            windowsHide: true, // hide the CLI child's console; the user's Chrome (a GUI grandchild) stays visible
-            env: playwrightCliEnv(),
-          });
-          const [listStatus, listOut] = await Promise.race([
-            Promise.all([listProc.exited, new Response(listProc.stdout).text()]),
-            new Promise<[number, string]>((resolve) =>
-              setTimeout(() => {
-                if (listProc.exitCode === null && running) log(`session ${namespacedSession} is running but did not list its tabs in ${patience / 1000}s; starting its browser again`);
-                listProc.kill(); resolve([1, ""]);
-              }, patience)
-            ),
-          ]);
+          const noAnswer = () => { if (running) log(`session ${namespacedSession} is running but did not list its tabs in ${patience / 1000}s; starting its browser again`); };
+          const direct = await runCliDirect({ cli: [bin!, ...binArgs], args: ["tab-list"], session: namespacedSession, cwd: runWorkDir, env: playwrightCliEnv(), timeoutMs: patience });
+          let listStatus = 1, listOut = "";
+          if (typeof direct === "object") {
+            ({ status: listStatus, stdout: listOut } = direct);
+            if (direct.timedOut) noAnswer();
+          } else if (direct !== "no-session") {
+            const listProc = Bun.spawn([bin, ...binArgs, "tab-list", `-s=${namespacedSession}`], {
+              cwd: runWorkDir,
+              stdin: "ignore",
+              stdout: "pipe",
+              stderr: "pipe",
+              windowsHide: true, // hide the CLI child's console; the user's Chrome (a GUI grandchild) stays visible
+              env: playwrightCliEnv(),
+            });
+            [listStatus, listOut] = await Promise.race([
+              Promise.all([listProc.exited, new Response(listProc.stdout).text()]),
+              new Promise<[number, string]>((resolve) =>
+                setTimeout(() => {
+                  if (listProc.exitCode === null) noAnswer();
+                  listProc.kill(); resolve([1, ""]);
+                }, patience)
+              ),
+            ]);
+          }
           if (listStatus === 0 && listOut.trim()) {
             if (isOpenNoUrl) {
               log(`session ${namespacedSession} already has tabs, returning tab-list hint`);
@@ -1947,37 +1961,45 @@ export async function serve() {
       const runStartedAt = Date.now(); // downloads must be newer than this
       const sessionOption = `-s=${namespacedSession}`;
       const cliArgs = filteredArgs.includes("--") ? [sessionOption, ...filteredArgs] : [...filteredArgs, sessionOption];
-      const proc = Bun.spawn([bin, ...binArgs, ...cliArgs], {
-        cwd: runWorkDir,
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        windowsHide: true, // hide the CLI child's console; the user's Chrome (a GUI grandchild) stays visible
-        env: playwrightCliEnv(childEnv),
-      });
-      if (sessionEnded) void whileStopping(namespacedSession, { detail: "closed by command", tabsLeft: tabsLeftOpen }, () => proc.exited);
-
       const TIMEOUT = 60_000;
       let timedOut = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          proc.kill();
-          reject(new Error("timeout"));
-        }, TIMEOUT);
-      });
-      let [status, stdout, rawStderr] = await Promise.race([
-        Promise.all([
-          proc.exited,
-          new Response(proc.stdout).text(),
-          new Response(proc.stderr).text(),
-        ]),
-        timeout.then(() => [1, "", ""] as [number, string, string]),
-      ]).catch(
-        () => [1, "", `Command timed out after ${TIMEOUT / 1000}s\n`] as [number, string, string],
-      ) as [number, string, string];
-      clearTimeout(timer);
+      let status: number, stdout: string, rawStderr: string;
+      // Straight over the session's socket when that is all the CLI would do. It answers unless
+      // nothing was sent, so the CLI below never repeats a command.
+      const direct = await runCliDirect({ cli: [bin!, ...binArgs], args: filteredArgs, session: namespacedSession, cwd: runWorkDir, env: playwrightCliEnv(childEnv), timeoutMs: TIMEOUT });
+      if (typeof direct === "object") ({ status, stdout, stderr: rawStderr, timedOut } = direct);
+      else {
+        const proc = Bun.spawn([bin, ...binArgs, ...cliArgs], {
+          cwd: runWorkDir,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+          windowsHide: true, // hide the CLI child's console; the user's Chrome (a GUI grandchild) stays visible
+          env: playwrightCliEnv(childEnv),
+        });
+        // `close` is never sent directly, so it always comes through here.
+        if (sessionEnded) void whileStopping(namespacedSession, { detail: "closed by command", tabsLeft: tabsLeftOpen }, () => proc.exited);
+
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            proc.kill();
+            reject(new Error("timeout"));
+          }, TIMEOUT);
+        });
+        [status, stdout, rawStderr] = await Promise.race([
+          Promise.all([
+            proc.exited,
+            new Response(proc.stdout).text(),
+            new Response(proc.stderr).text(),
+          ]),
+          timeout.then(() => [1, "", ""] as [number, string, string]),
+        ]).catch(
+          () => [1, "", `Command timed out after ${TIMEOUT / 1000}s\n`] as [number, string, string],
+        ) as [number, string, string];
+        clearTimeout(timer);
+      }
 
       const configuredHandshakeTimeout = Number(childEnv.PWMCP_TEST_CONNECTION_TIMEOUT);
       const handshakeTimeoutMs = Number.isFinite(configuredHandshakeTimeout) && configuredHandshakeTimeout > 0

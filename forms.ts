@@ -14,7 +14,7 @@
 // submit-control classifier, the trial decision) is a pure function, so it is unit-tested without a
 // real Chrome; the generated page code is verified end-to-end on a machine with a browser.
 
-import { runCodeOnSession } from "./fill-secret.ts";
+import { runCodeOnSession, runProbeOnSession } from "./fill-secret.ts";
 
 // ---------------- forms ----------------
 
@@ -266,7 +266,7 @@ export function extractRunResult(text: string): any {
 
 /** Run `forms` on the session's live browser and return the merged report. */
 export async function formsOnSession(opts: { socketRoot: string; session: string; cwd: string }): Promise<FormsReport> {
-  const { isError, text } = await runCodeOnSession({ ...opts, code: buildFormsCode(), json: true });
+  const { isError, text } = await runProbeOnSession({ ...opts, code: buildFormsCode() });
   if (isError) throw new Error((text.match(/[^\n]*(?:refused|Error)[^\n]*/)?.[0] || text.trim().split("\n")[0] || "forms: could not read the page").slice(0, 300));
   const o = extractRunResult(text);
   if (!o || typeof o !== "object" || !Array.isArray(o.forms?.forms)) throw new Error("forms: the page returned no form data");
@@ -535,7 +535,7 @@ export function buildSubmitProbeCode(target: string): string {
 
 /** Inspect a click/dblclick target on the live session and decide whether the trial guard blocks it. */
 export async function probeSubmitControl(opts: { socketRoot: string; session: string; cwd: string }, target: string): Promise<{ submits: boolean; info: SubmitProbe | null }> {
-  const { isError, text } = await runCodeOnSession({ ...opts, code: buildSubmitProbeCode(target), json: true });
+  const { isError, text } = await runProbeOnSession({ ...opts, code: buildSubmitProbeCode(target) });
   if (isError) return { submits: false, info: null }; // can't resolve the target: let the click itself fail
   const info = extractRunResult(text) as SubmitProbe | null;
   return { submits: classifySubmitControl(info), info };

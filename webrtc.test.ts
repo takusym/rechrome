@@ -5,6 +5,7 @@ import { join } from "path";
 import { startSignalRelay } from "./signal-relay.ts";
 import { newToken, roomAuthOf, roomOf } from "./secret.ts";
 import { WebrtcClient, WebrtcHost, liveBridge, runBridge, signalSocketUrl, spawnBridge } from "./webrtc.ts";
+import { sendRun } from "./client-daemon.ts";
 import { PROTOCOL, UPGRADE_REQUIRED } from "./peer-version.ts";
 import { writeFileSync } from "fs";
 
@@ -25,6 +26,8 @@ const echo = async (req: Request, token: string) => {
   if (url.pathname === "/big") return new Response(new Uint8Array(200_000).map((_, i) => i % 251), { headers: { "content-type": "application/octet-stream" } });
   return Response.json({ method: req.method, path: url.pathname + url.search, body: req.method === "POST" ? await req.text() : null, token });
 };
+/** Drop the host's peer connections but keep its room, as a network change does. */
+const closeAll = (host: any) => { for (const room of host.rooms.values()) for (const id of [...room.peers.keys()]) host.closePeer(room, id); };
 const settle = (ms = 300) => new Promise(r => setTimeout(r, ms));
 
 test("relay answers the /ping probe that tells it apart from a daemon", async () => {
@@ -77,6 +80,27 @@ test("the loopback bridge carries plain HTTP and needs its own key", async () =>
   expect(await res.json()).toMatchObject({ path: "/ping", token });
   stop(); host.stop();
   expect(await liveBridge(token, dir)).toBeNull();
+}, 30_000);
+
+test("the bridge says when a sent command was lost; only a read is sent again", async () => {
+  const token = newToken();
+  let runs = 0;
+  const first = hostFor(token, async () => { runs++; first.stop(); await settle(10_000); return new Response(); });
+  await settle();
+  const dir = mkdtempSync(join(tmpdir(), "rech-bridge-"));
+  const { info, stop } = await runBridge(token, signal, { dir });
+  try {
+    expect(await liveBridge(token, dir)).toMatchObject({ reportsLost: true });
+    const send = (args: string[]) => sendRun({ url: `http://127.0.0.1:${info.port}/run`, headers: { Authorization: `Bearer ${info.key}` }, body: JSON.stringify({ args }), args, timeoutMs: 20_000 });
+    expect(await (await send(["click", "e1"])).json()).toMatchObject({ status: 1, notReplayed: true });
+    expect(runs).toBe(1);
+    // A read is lost with the next host, and answered once that one is back.
+    const second = hostFor(token, async () => { if (++runs === 2) { closeAll(second); await settle(10_000); } return Response.json({ status: 0, stdout: "tabs" }); });
+    await settle();
+    expect(await (await send(["tab-list"])).json()).toMatchObject({ stdout: "tabs" });
+    expect(runs).toBe(3);
+    second.stop();
+  } finally { stop(); }
 }, 30_000);
 
 test("a host that drops is reconnected to by the bridge on the next request", async () => {
