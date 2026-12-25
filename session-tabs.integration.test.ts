@@ -80,7 +80,8 @@ const [sock, stateFile, logFile, session, modern, tookBack] = process.argv.slice
 const log = e => appendFileSync(logFile, JSON.stringify({ t: Date.now(), session, ...e }) + "\n");
 const load = () => JSON.parse(readFileSync(stateFile, "utf8"));
 const save = st => writeFileSync(stateFile, JSON.stringify(st));
-setInterval(() => { if (!existsSync(stateFile)) { rmSync(sock, { force: true }); process.exit(0); } }, 100);
+let ending = false; // its last tab is closed: it says so before it goes, also when the CLI has removed the state file by then
+setInterval(() => { if (!ending && !existsSync(stateFile)) { rmSync(sock, { force: true }); process.exit(0); } }, 100);
 class Page {
   constructor(tabs, tab) { this.tabs = tabs; this.tab = tab; this.closed = false; }
   context() { return { pages: () => this.tabs.filter(p => !p.closed) }; }
@@ -112,7 +113,7 @@ const methods = {
       report.closed++; return false;
     });
     st.current = 0;
-    if (st.tabs.length) save(st); else setTimeout(() => endSession("command", "its last tab was closed by command"), 20);
+    if (st.tabs.length) save(st); else ending = true, setTimeout(() => endSession("command", "its last tab was closed by command"), 20);
     return report;
   },
 };
