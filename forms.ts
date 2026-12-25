@@ -369,11 +369,14 @@ const OFF_HINT = "Turn the guard off to allow it: rech trial off";
 export function trialDecision(on: boolean, args: string[]): TrialDecision {
   if (!on) return { kind: "allow" };
   const cmd = args[0];
+  // What follows a "--" is literal text to type, never an option.
+  const end = args.indexOf("--");
+  const options = end < 0 ? args : args.slice(0, end);
   if (cmd === "press" || cmd === "keydown") {
     if (SUBMIT_KEY.test(args[1] || "")) return { kind: "refuse", reason: `trial mode is on: refusing to press ${args[1]} (it can submit a form). ${OFF_HINT}` };
     return { kind: "allow" };
   }
-  if ((cmd === "type" || cmd === "fill-secret") && args.some(a => a === "--submit" || a === "--submit=true")) {
+  if ((cmd === "type" || cmd === "fill-secret") && options.some(a => a === "--submit" || a === "--submit=true")) {
     return { kind: "refuse", reason: `trial mode is on: refusing ${cmd} --submit (it presses Enter after typing, which can submit). Drop --submit. ${OFF_HINT}` };
   }
   if (cmd === "click" || cmd === "dblclick") {
@@ -388,7 +391,7 @@ export function trialDecision(on: boolean, args: string[]): TrialDecision {
 // via a page event handler). Before any of these runs while trial is on, the submit-blocker is
 // (re)installed on the session's page, so page JS calling form.submit()/requestSubmit() — or a
 // native submit from an allowed click — is neutralized, not just the CLI action itself.
-export const TRIAL_ACTION_COMMANDS = new Set(["click", "dblclick", "press", "keydown", "keyup", "type", "fill", "fill-secret", "select", "check", "uncheck", "hover"]);
+export const TRIAL_ACTION_COMMANDS = new Set(["click", "dblclick", "press", "keydown", "keyup", "type", "fill", "paste", "fill-secret", "select", "check", "uncheck", "hover"]);
 
 // The page function installed on each frame. Idempotent: it adds a capturing submit listener and
 // overrides HTMLFormElement.prototype.submit/requestSubmit ONCE, both gated on a live flag so

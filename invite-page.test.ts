@@ -2,9 +2,10 @@ import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "fs";
 import { deriveRoom, fetchInviteInfo, inviteLines, renderInvite, type InviteResult, type PingInfo } from "./invite-page.ts";
 import { newToken, roomAuthOf, roomOf } from "./secret.ts";
-import { BUNDLE, sourceHash } from "./scripts/build-invite-page.ts";
+import { BUNDLE, sourceHash } from "./scripts/build-share-page.ts";
+import { PROTOCOL } from "./peer-version.ts";
 
-test("the committed bundle is built from the current sources (bun run build-invite-page)", async () => {
+test("the committed bundle is built from the current sources (bun run build-share-page)", async () => {
   expect(readFileSync(BUNDLE, "utf8").split("\n")[0]).toContain(`source-sha256: ${await sourceHash()}`);
 });
 
@@ -15,9 +16,11 @@ test("the page's derivations equal the CLI's", async () => {
   }
 });
 
-test("the bundle and the landing page never build HTML from host data, and don't log", () => {
-  const source = readFileSync(new URL("./invite-page.ts", import.meta.url), "utf8");
-  expect(source).not.toMatch(/innerHTML|insertAdjacentHTML|document\.write|console\./);
+test("the page never builds HTML from host data, and doesn't log", () => {
+  for (const file of ["invite-page.ts", "share-page.ts", "share-page-ui.ts", "share-client.ts"]) {
+    const source = readFileSync(new URL(`./${file}`, import.meta.url), "utf8");
+    expect(source).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write|console\.|\beval\(|new Function/);
+  }
 });
 
 const text = (r: InviteResult) => inviteLines(r).map(l => l.text).join("\n");
@@ -53,6 +56,11 @@ test("used and expired invites say the command won't work", () => {
   expect(with_("used")).toContain("already used");
   expect(with_("used")).toContain("someone else did");
   expect(with_("expired")).toContain("expired unused");
+});
+
+test("the host's rechrome is shown when it says", () => {
+  expect(text({ state: "online", info: { ...full, version: "1.60.0", protocol: PROTOCOL } }).split("\n")[0]).toBe("● Host online, rechrome 1.60.0");
+  expect(text({ state: "online", info: full }).split("\n")[0]).toBe("● Host online");
 });
 
 test("problems on the host are shown", () => {
@@ -103,7 +111,8 @@ test("a client with no host, or an empty welcome, is offline; the secret stays o
   const a = fakeSignal((_h, ws) => ws.close(4404));
   expect(await fetchInviteInfo(token, { signal: "https://s.example/" })).toEqual({ state: "offline" });
   expect(a.urls[0]).toBe(`wss://s.example/${roomOf(token)}`);
-  expect(a.sent[0]).toEqual({ type: "hello", role: "client", auth: roomAuthOf(token) });
+  // The page says its protocol and that it is a page (it has no release version of its own).
+  expect(a.sent[0]).toEqual({ type: "hello", role: "client", auth: roomAuthOf(token), protocol: PROTOCOL, page: "share" });
   expect(JSON.stringify(a.sent) + a.urls[0]).not.toContain(token);
   fakeSignal((_h, ws) => ws.say({ type: "welcome", peer: "p", hostPresent: false }));
   expect(await fetchInviteInfo(token, { signal: "https://s.example/" })).toEqual({ state: "offline" });
