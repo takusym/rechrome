@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, writeFile, rm, realpath, stat, open, link, copyFile, readdir, rmdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, rm, realpath, stat, statfs, open, link, copyFile, readdir, rmdir } from 'node:fs/promises';
 import { createReadStream, constants as fsConstants } from 'node:fs';
 import { basename, join, isAbsolute, sep } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -659,6 +659,15 @@ export async function reapInputFiles(root: string, sessionLive: (session: string
   }
 }
 
+// Uploads have no size limit by default, so keep this much of the host's temp disk free.
+const FREE_DISK_MARGIN = 256 * 1024 * 1024;
+/** Refuse the next `bytes` of an upload when staging them would leave the host short of disk. */
+export async function assertFreeDisk(dir: string, bytes: number, margin = FREE_DISK_MARGIN): Promise<void> {
+  // No statfs on this platform or filesystem: an ENOSPC from the write itself still ends the upload.
+  const fs = await statfs(dir).catch(() => undefined);
+  if (fs && fs.bavail * fs.bsize < bytes + margin) throw new Error('Not enough free disk on the host for this upload');
+}
+
 type UploadOptions = {
   policy: UploadPolicy | undefined; payload: unknown; args: string[]; stagingKey?: string; inputDirectory?: string;
   run: (args: string[]) => Promise<UploadResult>; audit: (event: UploadAudit) => void;
@@ -765,6 +774,7 @@ export async function receiveUpload(options: UploadOptions): Promise<UploadResul
       if (bytes.toString('base64') !== p.data) throw new Error('Upload is not canonical base64');
       const size = (stage?.size ?? 0) + bytes.length;
       if (!bytes.length || size > limit) throw new Error('Upload is empty or exceeds maxBytes');
+      await assertFreeDisk(dir, bytes.length);
       await writeFile(path, bytes, { mode:0o600, flag:stage ? 'a' : 'wx' });
       if (part && !part.last) {
         const saved: Stage = {dir,descriptor,next:part.index+1,size};

@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { stat, readFile } from 'node:fs/promises';
 import { dirname, basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { prepareUpload, prepareStdinUpload, uploadParts, uploadScript, dropScript, dropParts, receiveUpload, readHostFile, validateUploadPolicy, currentPageOrigin, readRequestJson, typeForName, parseUploadTypes, parseByteSize, describeUploadPolicy, MAX_REQUEST_BYTES, MAX_DROP_FILES, type UploadAudit, type UploadPayload, type UploadPolicy } from './scoped-upload.ts';
+import { prepareUpload, prepareStdinUpload, assertFreeDisk, uploadParts, uploadScript, dropScript, dropParts, receiveUpload, readHostFile, validateUploadPolicy, currentPageOrigin, readRequestJson, typeForName, parseUploadTypes, parseByteSize, describeUploadPolicy, MAX_REQUEST_BYTES, MAX_DROP_FILES, type UploadAudit, type UploadPayload, type UploadPolicy } from './scoped-upload.ts';
 import { authorizeProfileRequest, type Listener } from './listeners.ts';
 const tenMiB = 10 * 1024 * 1024;
 const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0"/></svg>');
@@ -512,4 +512,11 @@ test('a probe hovers with names, types and sizes only, under the listener\'s lim
   for (const policy of [{ maxBytes: svg.length - 1 }, { contentTypes: ['image/png'] }])
     expect((await receiveUpload({ policy, payload: probe!.upload, args: ['upload'], audit: () => {}, run: async () => { throw Error('must not run'); } })).status).toBe(1);
   expect((await receiveUpload({ policy: {}, payload: { ...probe!.upload, size: 0 }, args: ['upload'], audit: () => {}, run: async () => { throw Error('must not run'); } })).stderr).toContain('empty');
+});
+
+test('an upload that would leave the host short of disk is refused', async () => {
+  await assertFreeDisk(import.meta.dir, 1, 0);
+  await expect(assertFreeDisk(import.meta.dir, Number.MAX_SAFE_INTEGER)).rejects.toThrow('Not enough free disk');
+  // No answer about the disk (here: no such directory) leaves the decision to the write itself.
+  await assertFreeDisk('/nonexistent/rech', Number.MAX_SAFE_INTEGER);
 });
