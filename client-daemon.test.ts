@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import net from "net";
@@ -235,6 +235,40 @@ test("a daemon on this machine is asked directly: no client daemon is started, a
     expect(runs).toBe(2);
     expect(existsSync(join(home, ".rechrome", "client-daemon.json"))).toBe(false);
   } finally {
+    stub.stop(true);
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("a proxy variable does not send a loopback command, its key or its secret to the proxy", async () => {
+  const home = mkdtempSync(join(tmpdir(), "rech-proxy-"));
+  let proxied = "";
+  let runs = 0;
+  const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (r) => { proxied += `${r.method} ${r.url} ${r.headers.get("authorization")} ${await r.text()}\n`; return new Response("denied", { status: 403 }); } });
+  const stub = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (r) => {
+    if ((await r.text()).includes("hunter2-canary")) runs++;
+    return Response.json({ status: 0, stdout: "filled\n", stderr: "", files: [] });
+  } });
+  try {
+    const at = `http://127.0.0.1:${proxy.port}`;
+    // Without the caller's own proxy settings: a NO_PROXY there would hide the leak.
+    const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/_proxy$/i.test(k) && k !== "RECH_NO_CLIENT_DAEMON"));
+    const base = { ...clean, HOME: home, USERPROFILE: home, PW: "hunter2-canary", RECH_IDENTITY: "cwd", HTTP_PROXY: at, http_proxy: at, NODE_USE_ENV_PROXY: "1" };
+    for (const [host, mode] of [["127.0.0.1", {}], ["localhost", {}], ["127.0.0.1", { RECH_NO_CLIENT_DAEMON: "1" }]] as const) {
+      const p = Bun.spawn([process.execPath, join(import.meta.dir, "rechrome.ts"), "fill-secret", "e3", "--from-env", "PW", "--allow-domain", "a.test"],
+        { cwd: home, env: { ...base, ...mode, RECHROME_URL: `http://${host}:${stub.port}/#key=stub-key-0123456789` }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
+      expect({ code, out, err, proxied }).toMatchObject({ code: 0, out: "filled\n", proxied: "" });
+    }
+    expect(runs).toBe(3);
+    // `rech profiles` asks for each profile's tabs with a command of its own.
+    mkdirSync(join(home, ".rechrome"), { recursive: true });
+    writeFileSync(join(home, ".rechrome", "profiles.json"), JSON.stringify({ qa: { profileDir: "QA", extensionId: "a".repeat(32), token: "t" } }));
+    const p = Bun.spawn([process.execPath, join(import.meta.dir, "rechrome.ts"), "profiles"],
+      { cwd: home, env: { ...base, RECHROME_URL: `http://127.0.0.1:${stub.port}/#key=stub-key-0123456789` }, stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+    expect({ out: await new Response(p.stdout).text(), proxied }).toEqual({ out: expect.stringContaining("Connected"), proxied: "" });
+  } finally {
+    proxy.stop(true);
     stub.stop(true);
     rmSync(home, { recursive: true, force: true });
   }

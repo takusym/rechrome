@@ -8,6 +8,7 @@ import { roomOf } from "./secret.ts";
 import { WebrtcClient } from "./webrtc.ts";
 import { PROTOCOL, peerVersionOf, type PeerVersion } from "./peer-version.ts";
 import { ownOptions } from "./daemon-manager.ts";
+import { isLoopback } from "./listeners.ts";
 
 export const CLIENT_DAEMON_DIR = join(homedir(), ".rechrome");
 export const CLIENT_DAEMON_SOCK = join(CLIENT_DAEMON_DIR, "client-daemon.sock");
@@ -436,6 +437,61 @@ const timedOut = (error: unknown) => (error as Error | undefined)?.name === "Tim
 /** The connection ended without a whole answer, so the command may have run. */
 const lostAfterSending = (error: unknown) => timedOut(error) || ["ECONNRESET", "ConnectionClosed", "EPIPE"].includes(errorCode(error));
 
+/** A URL on this machine (`localhost`, 127.x, `[::1]`). */
+export const isLoopbackUrl = (url: string) => {
+  const host = new URL(url).hostname.replace(/^\[|\]$/g, "");
+  return host === "localhost" || isLoopback(host);
+};
+
+/** bun's fetch wording, which the Rust client shares (rs/src/http.rs). */
+const FETCH_WORDING: Record<string, string> = {
+  ECONNREFUSED: "ECONNREFUSED: Unable to connect. Is the computer able to access the url?",
+  ECONNRESET: "ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()",
+};
+
+/** HTTP_PROXY, https_proxy, ALL_PROXY …: bun's fetch may send a request there, whatever its URL. */
+const proxyVariableSet = () => Object.entries(process.env).some(([name, value]) => /_proxy$/i.test(name) && !/^no_proxy$/i.test(name) && !!value);
+
+/**
+ * One POST, never resent, on a connection of its own. A loopback target must not go through
+ * HTTP_PROXY, which would get the key, the command and any secret in plain text: bun's fetch uses
+ * that variable even for 127.0.0.1, node:http with its own agent does not. Fails as fetch does.
+ * Without such a variable fetch sends it, whose reading of unusual answers the Rust client shares.
+ */
+export function postRun(url: string, headers: Record<string, string>, body: string, timeoutMs: number): Promise<Response> {
+  if (!isLoopbackUrl(url) || !proxyVariableSet()) return fetch(url, { method: "POST", headers, body, keepalive: false, signal: AbortSignal.timeout(timeoutMs) });
+  return new Promise((resolve, reject) => {
+    const fail = (error: Error & { code?: string }) => {
+      clearTimeout(timer);
+      reject(Object.assign(error, { message: FETCH_WORDING[error.code ?? ""] ?? error.message }));
+    };
+    const cutOff = () => fail(Object.assign(new Error("closed"), { code: "ECONNRESET" }));
+    const tls = new URL(url).protocol === "https:";
+    const req = (tls ? https : http).request(url, {
+      method: "POST",
+      agent: tls ? new https.Agent({ keepAlive: false }) : new http.Agent({ keepAlive: false }),
+      // Nothing here unpacks an answer.
+      headers: { ...headers, "Accept-Encoding": "identity", "Content-Length": String(Buffer.byteLength(body)) },
+    }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("error", cutOff);
+      res.on("close", () => { if (!res.complete) cutOff(); });
+      res.on("end", () => {
+        if (!res.complete) return cutOff();
+        clearTimeout(timer);
+        resolve(new Response(chunks.length ? Buffer.concat(chunks) : null, { status: res.statusCode, headers: { "content-type": res.headers["content-type"] ?? "" } }));
+      });
+    });
+    const timer = setTimeout(() => {
+      reject(new DOMException("The operation timed out.", "TimeoutError"));
+      req.destroy();
+    }, timeoutMs);
+    req.on("error", fail);
+    req.end(body);
+  });
+}
+
 /**
  * Send a /run request: through the client daemon when one is given, else straight to its URL. A
  * command that may have run is never sent a second time, unless it only reads (isIdempotentCommand):
@@ -455,8 +511,7 @@ export async function sendRun(req: ClientDaemonRunRequest, clientDaemon?: Client
     try { return await whole(await forwardViaClientDaemon(clientDaemon, req)); }
     catch (error) { if (!idempotent && !neverSent(error)) return lost(error); }
   }
-  // No kept-alive connection for a command that must not repeat: HTTP clients may resend on a stale one.
-  const direct = async () => whole(await fetch(req.url, { method: req.method ?? "POST", headers: req.headers, body: req.body, keepalive: idempotent, signal: AbortSignal.timeout(req.timeoutMs ?? 70_000) }));
+  const direct = async () => whole(await postRun(req.url, req.headers ?? {}, req.body ?? "", req.timeoutMs ?? 70_000));
   try {
     const res = await direct();
     // A WebRTC bridge lost its connection: a read may try again on a new one.
