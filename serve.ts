@@ -242,6 +242,13 @@ export function reportedDownloads(output: string): { name: string; rel: string }
   }
   return out;
 }
+/**
+ * The files that a command's output names, each once. A match starts only where a run of these characters begins, and
+ * takes the longest name from there. Tried from each character of a long run (base64 or hex from an `eval`), 64 KB
+ * took seconds, and the daemon answers nobody meanwhile.
+ */
+export const mentionedFiles = (output: string): string[] =>
+  [...new Set([...output.matchAll(/(?<![\w./-])[\w./-]+\.(?:png|jpe?g|pdf|json|ya?ml)\b/gi)].map((m) => m[0]))];
 function noteSession(sess: string, now: number): void {
   recentSessions.set(sess, now);
   if (recentSessions.size > 64) {
@@ -2256,10 +2263,8 @@ export async function serve() {
       }
 
       // Detect files mentioned in output
-      const filePattern = /[\w./-]+\.(?:png|jpe?g|pdf|json|ya?ml)\b/gi;
-      const mentionedFiles = [...new Set([...rawOutput.matchAll(filePattern)].map((m) => m[0]))];
       const outputFiles = new Set<string>();
-      for (const f of mentionedFiles) {
+      for (const f of mentionedFiles(rawOutput)) {
         if (!isUnderDir(runWorkDir, f)) continue;
         // Forward-slash for the wire: join() would use "\" on the Windows daemon, which
         // a POSIX client can't treat as a separator (it builds a literal-backslash path).
