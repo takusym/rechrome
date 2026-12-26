@@ -155,7 +155,17 @@ function readExtensionTokenFromLeveldb(userDataDir: string, profileDir: string, 
         if (b.length < 48 || b.readBigUInt64LE(b.length - 8) !== 0xdb4775248b80fb57n) throw new Error("Invalid table");
         const footer = b.subarray(b.length - 48), c = { p: 0 };
         varint(footer, c); varint(footer, c); // Skip metaindex handle.
-        for (const [, handle] of entries(block(b, footer.subarray(c.p)))) {
+        // A table is sorted, and its index gives each block a key at or after the block's last one and before the
+        // first one of the next block (often a shorter one that is in neither). So every version of the token lies in
+        // a block whose range, from the index key before to its own, includes `wanted`. The others hold the
+        // localStorage of every other site and are not decompressed. Damage in them goes unnoticed, which is safe:
+        // they can't hold a newer token, and LevelDB's own lookup doesn't read them either. An index key too short
+        // to be valid rules nothing out.
+        let upTo: Buffer | undefined;
+        for (const [indexKey, handle] of entries(block(b, footer.subarray(c.p)))) {
+          const after = upTo;
+          upTo = indexKey.length < 8 ? undefined : indexKey.subarray(0, -8);
+          if ((after && after.compare(wanted) > 0) || (upTo && upTo.compare(wanted) < 0)) continue;
           for (const [key, value] of entries(block(b, handle))) {
             if (key.length < 8) throw new Error("Invalid internal key");
             const tag = key.readBigUInt64LE(key.length - 8);

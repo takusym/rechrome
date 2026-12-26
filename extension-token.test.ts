@@ -41,6 +41,31 @@ function fixture(run: (dir: string, read: () => string | null) => void) {
   const dir = join(root, 'Profile 2', 'Local Storage', 'leveldb'); mkdirSync(dir, {recursive:true});
   try { run(dir, () => readExtensionTokenFromProfile(root, 'Profile 2', ext)); } finally { rmSync(root, {recursive:true, force:true}); }
 }
+type Row = [key: Buffer, seq: number, value: string | null]; // null = deleted
+const internal = (k: Buffer, seq: bigint, type: number) => { const tag = Buffer.alloc(8); tag.writeBigUInt64LE(seq * 256n + BigInt(type)); return cat(k, tag); };
+/** The index key LevelDB writes after a block: a key made as short as it can be, from the block's last one to before the next block's first. */
+function indexKey(last: Row, next?: Row) {
+  const [k, seq, value] = last, n = next?.[0];
+  let i = 0; while (n && i < Math.min(k.length, n.length) && k[i] === n[i]) i++;
+  if (i < k.length - 1 && (!n || (i < n.length && k[i]! + 1 < n[i]!))) return internal(cat(k.subarray(0, i), Buffer.from([k[i]! + 1])), 2n ** 56n - 1n, 1);
+  return internal(k, BigInt(seq), value === null ? 0 : 1);
+}
+/** A table with these blocks of sorted rows (one key: newest version first). The `damaged` ones can't be decoded; -1 is the index, -2 its last entry. */
+function table(blocks: Row[][], damaged: number[] = []) {
+  const parts: Buffer[] = [], index: [Buffer, Buffer][] = [];
+  let at = 0;
+  blocks.forEach((rows, i) => {
+    const data = dataBlock(rows.map(([k, seq, value]) => [internal(k, BigInt(seq), value === null ? 0 : 1), Buffer.from(value === null ? '' : '\x01' + value)]));
+    index.push([indexKey(rows.at(-1)!, blocks[i + 1]?.[0]), cat(v(at), v(data.length))]);
+    parts.push(data, Buffer.from([damaged.includes(i) ? 9 : 0, 0, 0, 0, 0])); at += data.length + 5;
+  });
+  const indexData = dataBlock(index), footer = Buffer.alloc(48);
+  if (damaged.includes(-2)) indexData[dataBlock(index.slice(0, -1)).length - 8] = 127; // shares more with the key before than that key has
+  cat(v(0), v(0), v(at), v(indexData.length)).copy(footer); footer.writeBigUInt64LE(0xdb4775248b80fb57n, 40);
+  return cat(...parts, indexData, Buffer.from([damaged.includes(-1) ? 9 : 0, 0, 0, 0, 0]), footer);
+}
+const row = (k: string, seq = 1, value: string | null = 'unrelated'): Row => [Buffer.from(k, 'latin1'), seq, value];
+const own = (name: string) => `_chrome-extension://${ext}\0\x01${name}`;
 test('decodes overlapping Snappy copies and rejects truncated blocks', () => {
   expect(decodeSnappy(Buffer.from([5, 0, 97, 1, 1])).toString()).toBe('aaaaa');
   expect(() => decodeSnappy(Buffer.from([5, 0, 97]))).toThrow();
@@ -60,6 +85,47 @@ test('WAL updates and deletions override SST; other origins never supply the tok
 test('malformed table does not return a stale token from other files', () => fixture((dir, read) => {
   writeFileSync(join(dir, '000010.ldb'), sst(100, old));
   writeFileSync(join(dir, '000011.ldb'), Buffer.from('broken'));
+  expect(read()).toBeNull();
+}));
+test('finds the token wherever it lies in a table, however the table is cut into blocks', () => fixture((dir, read) => {
+  const others = ['META:https://a.test', own('aaa'), own('auth-toke'), own('auth-token2'), own('zzz'), '_https://a.test\0\x01theme'].map(k => row(k));
+  const rows = [...others, row(`_chrome-extension://${'b'.repeat(32)}\0\x01auth-token`, 9, old), row(own('auth-token'), 7, token)].sort((a, b) => a[0].compare(b[0]));
+  for (let cuts = 0; cuts < 1 << (rows.length - 1); cuts++) {
+    const blocks: Row[][] = [[]];
+    rows.forEach((r, i) => { blocks.at(-1)!.push(r); if (cuts & (1 << i)) blocks.push([]); });
+    writeFileSync(join(dir, '000010.ldb'), table(blocks));
+    expect(read()).toBe(token);
+    writeFileSync(join(dir, '000010.ldb'), table(blocks.map(b => b.filter(r => r[1] !== 7)).filter(b => b.length)));
+    expect(read()).toBeNull();
+  }
+}));
+test('the newest version of the token counts when its versions go on in the next blocks', () => fixture((dir, read) => {
+  const versions = (newest: string | null) => [
+    [row(own('aaa')), row(own('auth-token'), 300, newest)], [row(own('auth-token'), 200, old)], [row(own('auth-token'), 100, old), row(own('zzz'))],
+  ];
+  writeFileSync(join(dir, '000010.ldb'), table(versions(token)));
+  expect(read()).toBe(token);
+  writeFileSync(join(dir, '000010.ldb'), table(versions(null)));
+  expect(read()).toBeNull();
+  // Not compacted yet: a newer table without the token, and an older one that still has it.
+  writeFileSync(join(dir, '000009.ldb'), table([[row(own('auth-token'), 50, old)]]));
+  writeFileSync(join(dir, '000011.ldb'), table([[row(own('aaa'), 400)], [row(own('zzz'), 401)]]));
+  expect(read()).toBeNull();
+}));
+const site = [[row('META:https://a.test')], [row(own('aaa'))], [row(own('auth-a')), row(own('auth-token'), 7, token)], [row(own('zzz'))], [row('_https://a.test\0\x01theme')]];
+test('reads only the block that can hold the token, not the localStorage of every other site', () => fixture((dir, read) => {
+  writeFileSync(join(dir, '000010.ldb'), table(site, [0, 1, 3, 4]));
+  expect(read()).toBe(token);
+}));
+test('damage where a newer token could be never gives the older one', () => fixture((dir, read) => {
+  writeFileSync(join(dir, '000009.ldb'), sst(5, old));
+  for (const damaged of [2, -1, -2]) { // the token's block, the index, an index entry behind the token's
+    writeFileSync(join(dir, '000010.ldb'), table(site, [damaged]));
+    expect(read()).toBeNull();
+  }
+  writeFileSync(join(dir, '000010.ldb'), table([[row(own('aaa'))], [row(own('auth-a')), row(own('auth-z'))], [row(own('zzz'))]], [1]));
+  expect(read()).toBeNull();
+  writeFileSync(join(dir, '000010.ldb'), table([[row(own('auth-token'), 300, token)], [row(own('auth-token'), 200, old), row(own('zzz'))]], [1]));
   expect(read()).toBeNull();
 }));
 test('reads the Chromium 156+ SQLite LocalStorage store; other origins never supply the token', () => {
